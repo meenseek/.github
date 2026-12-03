@@ -39,9 +39,11 @@ CLEANUP_KINDS = {"absent", "ref_absent", "remote_ref_absent", "worktree_absent",
 KINDS = {"git_source", "installed_file", "file", "absent", "ref_absent", "remote_ref_absent",
          "worktree_absent", "process_absent", "http_json", "evidence", "improvement"}
 STATE_FIELDS = ("task_id", "session_id", "intent", "scope", "review", "final_review", "result_path", "resources", "outcome")
-STATE_OPTIONAL = ("status_basis", "owner_recovery", "source_preservation", "filesystem_recovery", "cleanup",
+RECOVERY_BINDINGS = ("owner_recovery", "source_preservation", "filesystem_recovery",
+                     "github_observer_recovery", "observer_runtime_recovery")
+STATE_OPTIONAL = (*RECOVERY_BINDINGS, "status_basis", "cleanup",
                   "control_records", "record_manifest", "origin", "handoff", "execution_owner", "scope_history",
-                  "reservation_resolutions", "github_observer_recovery", "armed_record")
+                  "reservation_resolutions", "armed_record")
 GITHUB_OBSERVER_ENV = "CODEX_COMPLETION_GH"
 DIRECT_RECORD_PARENT = Path(__file__).resolve().parents[2] / ".completion-records"
 _CONTROL = ContextVar("completion_control", default=None)
@@ -360,7 +362,7 @@ def capture_controls(state, *, final=False, result_raw=None, location=None, obse
             keep(read_control(resolution["evidence"])["source"])
         keep(state.get("status_basis"))
         keep(state.get("handoff", {}).get("basis"))
-        for name in ("owner_recovery", "source_preservation", "filesystem_recovery", "github_observer_recovery"):
+        for name in RECOVERY_BINDINGS:
             binding = state.get(name)
             seen = set()
             while binding:
@@ -659,7 +661,51 @@ def github_observer_environment(frozen):
     return current
 
 
+def observer_runtime_scope(scope_ref, scope, state):
+    binding = state["observer_runtime_recovery"]
+    fields(binding, ("evidence", "review"))
+    evidence = read_control(binding["evidence"])
+    fields(evidence, ("scope_sha256", "task_id", "request_digest", "previous_state_sha256",
+                      "authorization", "changes"))
+    if (state.get("scope") != scope_ref or
+            (evidence["scope_sha256"], evidence["task_id"], evidence["request_digest"]) !=
+            (scope_ref["sha256"], scope["task_id"], scope["request_digest"]) or
+            not github_observation_required([*scope["checks"], *state["resources"]])):
+        raise CompletionError("observer runtime recovery belongs to another scope or goal")
+    digest(evidence["previous_state_sha256"])
+    control_reference(evidence["authorization"])
+    if read_control(binding["review"]) != {"scope_sha256": scope_ref["sha256"],
+                                          "observer_runtime_recovery_sha256": binding["evidence"]["sha256"],
+                                          "status": "No Findings"}:
+        raise CompletionError("observer runtime recovery needs exact independent review")
+
+    frozen = scope["environment"]
+    changes = evidence["changes"]
+    fields(changes, (), ("git", "https_ca"))
+    if not changes:
+        raise CompletionError("observer runtime recovery requires a Git or trust certificate digest change")
+    original_git = {"path": frozen["binaries"]["git"], "sha256": frozen["binary_sha256"]["git"]}
+    projected = {**frozen, "binary_sha256": dict(frozen["binary_sha256"])}
+    for name, change in changes.items():
+        fields(change, ("path", "previous_sha256", "sha256"))
+        previous_sha, new_sha = digest(change["previous_sha256"]), digest(change["sha256"])
+        original = original_git if name == "git" else frozen["https_ca"]
+        if (original != {"path": change["path"], "sha256": previous_sha}
+                or previous_sha == new_sha):
+            raise CompletionError("observer runtime recovery requires new bytes at the exact frozen path")
+        if name == "git":
+            projected["binary_sha256"]["git"] = new_sha
+        else:
+            projected["https_ca"] = {"path": original["path"], "sha256": new_sha}
+    return {**scope, "environment": projected}
+
+
 def github_observer_scope(scope_ref, scope, state):
+    if "observer_runtime_recovery" in state:
+        scope = observer_runtime_scope(scope_ref, scope, state)
+        if ("github_observer_recovery" not in state
+                and scope["environment"] != scope_environment(scope, state["resources"])):
+            raise CompletionError("observer runtime differs from the exact reviewed environment")
     if "github_observer_recovery" not in state:
         return scope
     binding = state["github_observer_recovery"]
@@ -1982,7 +2028,7 @@ def final_review_fields(scope_ref, scope, state, result_sha, review_path, *, fre
     if "reservation_resolutions" in state:
         reservation_resolutions(scope, state)
         expected["reservation_resolutions_sha256"] = sha(canonical(state["reservation_resolutions"]))
-    for name in ("owner_recovery", "source_preservation", "filesystem_recovery", "github_observer_recovery"):
+    for name in RECOVERY_BINDINGS:
         if name in state:
             expected[name + "_sha256"] = state[name]["evidence"]["sha256"]
     if "record_root" in scope:

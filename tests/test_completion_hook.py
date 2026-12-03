@@ -1597,6 +1597,21 @@ class HookTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(self.state.read_bytes(), before)
 
+    def test_process_repair_rechecks_recovered_observer_before_running_ps(self):
+        state, proof, evidence, review, _, write_proof, arguments = self.process_repair_fixture()
+        state["observer_runtime_recovery"] = {"evidence": self.f.ref(evidence), "review": self.f.ref(review)}
+        self.f.write(self.state, state)
+        before = self.state.read_bytes()
+        write_proof({**proof, "previous_state_sha256": h.c.sha(before)})
+        with (mock.patch.object(h.c, "github_observer_scope", side_effect=h.c.CompletionError("ps digest changed")) as guard,
+              mock.patch.object(h.c, "process_identity") as process, redirect_stdout(io.StringIO()) as output):
+            code = h.main(["--bindings", str(self.root), "repair-process-record",
+                "--session", self.f.seed["session_id"], "--expected-sha256", h.c.sha(before), *arguments()])
+        self.assertEqual(code, 2, output.getvalue())
+        guard.assert_called_once()
+        process.assert_not_called()
+        self.assertEqual(self.state.read_bytes(), before)
+
     def test_installed_cli_does_not_create_local_bytecode(self):
         runtime = self.f.root / "runtime"; runtime.mkdir()
         import shutil
@@ -1734,7 +1749,7 @@ class HookTests(unittest.TestCase):
                   "--basis-sha256", self.f.ref(basis)["sha256"])
         before = self.state.read_bytes()
         gh = self.f.root / "gh"
-        gh.write_text("#!/bin/sh\nexit 1\n")
+        gh.write_text("#!/bin/sh\necho '[]'\n")
         gh.chmod(0o700)
         with mock.patch.dict(os.environ, {h.c.GITHUB_OBSERVER_ENV: str(gh)}):
             self.assertEqual(h.c.scope_environment(scope), scope["environment"])
@@ -1758,12 +1773,123 @@ class HookTests(unittest.TestCase):
             gh.write_text("#!/bin/sh\nexit 2\n")
             self.call("recover-github-observer", *args, ok=False)
             self.assertEqual(self.state.read_bytes(), before)
-            gh.write_text("#!/bin/sh\nexit 1\n")
+            gh.write_text("#!/bin/sh\necho '[]'\n")
             self.call("recover-github-observer", *args)
             state, _ = h.load_state(self.state)
             self.assertEqual(state["outcome"], "waiting")
             self.assertEqual(h.c.filesystem_scope(self.f.scope_ref, scope, state)["environment"]["binaries"]["gh"], str(gh))
             self.assertEqual(h.c.read_control(self.f.scope_ref), scope)
+            self.exercise_observer_runtime_recovery(scope)
+
+    def test_observer_runtime_recovery_accepts_frozen_github_observer_without_prior_recovery(self):
+        gh = self.f.root / "gh"
+        gh.write_text("#!/bin/sh\necho '[]'\n")
+        gh.chmod(0o700)
+        with mock.patch.dict(os.environ, {h.c.GITHUB_OBSERVER_ENV: str(gh)}):
+            self.arm_bind(finalize=False)
+            scope = h.c.read_control(self.f.scope_ref)
+            self.exercise_observer_runtime_recovery(scope, local_only=True)
+            repo = scope["repositories"][0]
+            h.c.git(repo, "remote", "add", "github", "https://github.com/fixture/testing.git")
+            self.call("reserve", "--id", "remote-branch", *self.basis())
+            resource = self.f.root / "remote-branch.json"
+            self.f.write(resource, {"kind": "remote_ref_absent", "target": {
+                "repository": repo, "remote": "github", "ref": "refs/heads/temporary"}})
+            self.call("attach", "--id", "remote-branch", "--resource", str(resource), *self.basis())
+            self.exercise_observer_runtime_recovery(scope)
+
+    def exercise_observer_runtime_recovery(self, scope, *, local_only=False):
+        self.call("outcome", "--status", "blocked", *self.basis())
+        original, before = h.load_state(self.state)
+        frozen = scope["environment"]
+        evidence = self.f.root / "runtime-evidence.json"
+        review = self.f.root / "runtime-review.json"
+        changes = {"git": {"path": frozen["binaries"]["git"],
+                           "previous_sha256": frozen["binary_sha256"]["git"], "sha256": h.c.sha(b"new git")}}
+        real = h.c.environment(frozen["workspace"])
+        current = {**real, "binary_sha256": {**real["binary_sha256"], "git": changes["git"]["sha256"]}}
+        ca = frozen["https_ca"]
+        if ca:
+            changes["https_ca"] = {"path": ca["path"], "previous_sha256": ca["sha256"], "sha256": h.c.sha(b"new CA")}
+            current["https_ca"] = {"path": ca["path"], "sha256": changes["https_ca"]["sha256"]}
+        proof = {"scope_sha256": self.f.scope_ref["sha256"], "task_id": scope["task_id"],
+                 "request_digest": scope["request_digest"], "previous_state_sha256": before,
+                 "authorization": original["status_basis"], "changes": changes}
+
+        def run(command, *args, ok=True, pointer_sha=None):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = h.main(["--bindings", str(self.root), command, "--session", scope["session_id"],
+                               "--expected-sha256", pointer_sha or h.c.sha(self.state.read_bytes()), *args])
+            self.assertEqual(code, 0 if ok else 2, output.getvalue())
+
+        def recover(*, claimed=proof, observed=current, valid_review=True, pointer_sha=None, ok=False):
+            self.f.write(evidence, claimed)
+            self.f.write(review, {"scope_sha256": self.f.scope_ref["sha256"], "status": "No Findings",
+                                  "observer_runtime_recovery_sha256": self.f.ref(evidence)["sha256"] if valid_review else "0" * 64})
+            with mock.patch.object(h.c, "environment", return_value=observed):
+                run("recover-observer-runtime", "--evidence", str(evidence), "--evidence-sha256", self.f.ref(evidence)["sha256"],
+                    "--review", str(review), "--review-sha256", self.f.ref(review)["sha256"], ok=ok, pointer_sha=pointer_sha)
+            if not ok:
+                self.assertEqual(h.c.sha(self.state.read_bytes()), before)
+
+        if local_only:
+            recover()
+            return
+        recover(pointer_sha="0" * 64)
+        recover(claimed={**proof, "previous_state_sha256": "0" * 64})
+        recover(claimed={**proof, "authorization": {**proof["authorization"], "sha256": "0" * 64}})
+        recover(valid_review=False)
+        recover(observed=real)
+        for name, value in (("settings_sha256", "0" * 64), ("workspace", str(self.f.root)),
+                            ("python", str(self.f.root / "python"))):
+            with self.subTest(extra_change=name):
+                recover(observed={**current, name: value})
+        for name in ("git", "gh", "ps"):
+            with self.subTest(changed_path=name):
+                recover(observed={**current, "binaries": {**current["binaries"], name: str(self.f.root / ("new-" + name))}})
+        for name in ("gh", "ps"):
+            with self.subTest(extra_digest=name):
+                recover(observed={**current, "binary_sha256": {**current["binary_sha256"], name: "0" * 64}})
+        if ca:
+            recover(observed={**current, "https_ca": {**current["https_ca"], "path": str(self.f.root / "ca.pem")}})
+            recover(claimed={**proof, "changes": {"git": changes["git"]}})
+        recover(ok=True)
+
+        recovered, _ = h.load_state(self.state)
+        for name, value in original.items():
+            if name != "control_records":
+                self.assertEqual(recovered[name], value, name)
+        self.assertEqual(recovered["control_records"][:len(original["control_records"])], original["control_records"])
+        self.assertEqual(h.c.read_control(self.f.scope_ref), scope)
+        evidence.unlink()
+        review.unlink()
+        late_resource = self.f.root / "late-remote-resource.json"
+        self.f.write(late_resource, {"kind": "remote_ref_absent", "target": {
+            "repository": scope["repositories"][0], "remote": "github", "ref": "refs/heads/late-temporary"}})
+        with mock.patch.object(h.c, "environment", return_value=current):
+            run("reserve", "--id", "late-remote", *self.basis())
+        _, after = h.load_state(self.state)
+        with mock.patch.object(h.c, "environment", return_value=real), mock.patch.object(h.c, "remote_identity") as remote:
+            run("reserve", "--id", "after-recovery", *self.basis(), ok=False)
+            run("attach", "--id", "late-remote", "--resource", str(late_resource), *self.basis(), ok=False)
+            remote.assert_not_called()
+        self.assertEqual(h.c.sha(self.state.read_bytes()), after)
+        with mock.patch.object(h.c, "environment", return_value=current):
+            run("attach", "--id", "late-remote", "--resource", str(late_resource), *self.basis())
+            run("reserve", "--id", "after-recovery", *self.basis())
+            resource = self.f.root / "absent-resource.json"
+            self.f.write(resource, {"kind": "absent", "target": {"path": str(self.f.root / "already-absent")}})
+            run("attach", "--id", "after-recovery", "--resource", str(resource), *self.basis())
+            run("outcome", "--status", "working", *self.basis())
+            final_review = h.c.final_review_fields(self.f.scope_ref, scope, recovered, self.f.ref(self.f.result_path)["sha256"],
+                                                  str(self.f.final_review_path))
+            for name in ("observer_runtime_recovery", "github_observer_recovery"):
+                if name in recovered:
+                    self.assertEqual(final_review[name + "_sha256"], recovered[name]["evidence"]["sha256"])
+            self.f.write(self.f.final_review_path, final_review)
+            run("complete", *self.goal_args(), *self.completion_args())
+        self.assertFalse(self.state.exists())
 
     def test_configuration_rotates_owned_observer_path(self):
         paths = [self.f.root / prefix / "gh" for prefix in ("old folder", "new folder")]

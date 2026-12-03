@@ -381,7 +381,7 @@ def hook(payload, root=ROOT, measurement_root=None):
 def waiting_observer_recovery(state):
     """Offer one continuation for the classified, now actionable blocker."""
     if (c.GITHUB_OBSERVER_ENV not in os.environ or state["outcome"] != "waiting" or
-            not state.get("scope") or "github_observer_recovery" in state):
+            not state.get("scope") or "github_observer_recovery" in state or "observer_runtime_recovery" in state):
         return False
     try:
         basis = c.read_control(state["status_basis"])
@@ -558,7 +558,7 @@ def adopt_session(filename, state, before, args):
 def extend_scope(state, before, filename, args):
     if state["scope"] is None or state["outcome"] != "waiting":
         raise c.CompletionError("scope extension requires the existing waiting binding")
-    if any(name in state for name in ("source_preservation", "filesystem_recovery", "github_observer_recovery")):
+    if any(name in state for name in c.RECOVERY_BINDINGS if name != "owner_recovery"):
         raise c.CompletionError("resolve the existing recovery boundary before extending scope")
     if "cleanup" in state or "record_manifest" in state:
         raise c.CompletionError("reviewed record cleanup must finish before extending scope")
@@ -657,6 +657,7 @@ def repair_process_record(state, before, args):
     c.text(source["source_tool"]); c.text(source["source_call_id"])
     if c.canonical({key: source[key] for key in target}) != c.canonical(target):
         raise c.CompletionError("process identity differs from the supplied observation")
+    c.github_observer_scope(state["scope"], scope, state)
     if c.process_identity(target["pid"]) is not None:
         raise c.CompletionError("historical process repair requires current PID absence")
     expected = {"scope_sha256": state["scope"]["sha256"], "evidence_sha256": proof_ref["sha256"],
@@ -832,7 +833,7 @@ def main(argv=None):
     subs.add_parser("hook")
     config = subs.add_parser("configure")
     config.add_argument("--existing", required=True); config.add_argument("--output", required=True)
-    for name in ("arm", "bind", "extend", "reserve", "attach", "resolve-reservation", "repair-process-record", "finalize", "complete", "outcome", "inspect", "unbind", "release", "recover-owner", "preserve-source", "recover-filesystem", "recover-github-observer", "adopt"):
+    for name in ("arm", "bind", "extend", "reserve", "attach", "resolve-reservation", "repair-process-record", "finalize", "complete", "outcome", "inspect", "unbind", "release", "recover-owner", "preserve-source", "recover-filesystem", "recover-github-observer", "recover-observer-runtime", "adopt"):
         item = subs.add_parser(name)
         item.add_argument("--session", required=True)
         if name == "arm":
@@ -865,7 +866,7 @@ def main(argv=None):
                 "read {result,review} JSON from stdin. If the original record directory is absent, "
                 "optional records [{path,sha256,data}] supply reviewed task control bytes as Base64."))
         if name == "repair-process-record": item.add_argument("--id", required=True)
-        if name in {"recover-owner", "preserve-source", "recover-filesystem", "recover-github-observer", "resolve-reservation", "repair-process-record"}:
+        if name in {"recover-owner", "preserve-source", "recover-filesystem", "recover-github-observer", "recover-observer-runtime", "resolve-reservation", "repair-process-record"}:
             item.add_argument("--evidence", required=True); item.add_argument("--evidence-sha256", required=True)
             item.add_argument("--review", required=True); item.add_argument("--review-sha256", required=True)
         if name == "recover-filesystem":
@@ -948,29 +949,37 @@ def main(argv=None):
                                     process_target(resource["target"])
                                 if resource["kind"] in {"ref_absent", "remote_ref_absent"}:
                                     c.validate_ref_observer(resource["kind"], resource["target"].get("ref"))
+                                protect_records(state, filename, [resource], admitting_resources=True)
                                 if resource["kind"] == "remote_ref_absent":
                                     target = resource["target"]
                                     target["remote_binding"] = c.remote_identity(target["repository"], target["remote"])
-                                protect_records(state, filename, [resource], admitting_resources=True)
                                 found[0].update(resource, basis=basis)
                             if state["scope"] is None and "armed_record" in state:
                                 c.remember_control(state, basis)
-                        elif args.command == "recover-github-observer":
-                            if (state["outcome"] != "waiting" or state["scope"] is None or
-                                    "github_observer_recovery" in state or "record_manifest" in state):
-                                raise c.CompletionError("GitHub observer recovery requires a waiting task without prior recovery or cleanup")
-                            if not waiting_observer_recovery(state):
-                                raise c.CompletionError("waiting task has no actionable GitHub observer recovery")
+                        elif args.command in {"recover-github-observer", "recover-observer-runtime"}:
+                            if args.command == "recover-github-observer":
+                                key = "github_observer_recovery"
+                                if (state["outcome"] != "waiting" or state["scope"] is None or
+                                        key in state or "record_manifest" in state):
+                                    raise c.CompletionError("GitHub observer recovery requires a waiting task without prior recovery or cleanup")
+                                if not waiting_observer_recovery(state):
+                                    raise c.CompletionError("waiting task has no actionable GitHub observer recovery")
+                            else:
+                                key = "observer_runtime_recovery"
+                                if (state["outcome"] not in {"waiting", "blocked"} or state["scope"] is None or
+                                        key in state or state["final_review"] is not None or "record_manifest" in state):
+                                    raise c.CompletionError("observer runtime recovery requires a waiting or blocked task without prior runtime recovery or final inputs")
+                                c.control_reference(state.get("status_basis"))
                             binding = {"evidence": {"path": args.evidence, "sha256": args.evidence_sha256},
                                        "review": {"path": args.review, "sha256": args.review_sha256}}
                             if c.read_control(binding["evidence"])["previous_state_sha256"] != before:
-                                raise c.CompletionError("GitHub observer recovery is not for the exact previous pointer")
-                            proposed = {**state, "github_observer_recovery": binding}
+                                raise c.CompletionError("observer recovery is not for the exact previous pointer")
+                            proposed = {**state, key: binding}
                             scope = c.filesystem_scope(state["scope"], c.read_control(state["scope"]), proposed)
                             c.validate_state_identity(scope, state, filename)
                             recovery = c.owner_recovery(state["scope"], scope, state["owner_recovery"], state=proposed) if "owner_recovery" in state else None
                             c.validate_scope(scope, recovery, resources=state["resources"])
-                            state["github_observer_recovery"] = binding
+                            state[key] = binding
                         elif args.command == "recover-filesystem":
                             if state["outcome"] != "waiting" or state["scope"] is None or "filesystem_recovery" in state:
                                 raise c.CompletionError("filesystem recovery requires a waiting task without prior filesystem recovery")

@@ -41,3 +41,25 @@ Git·사용본·배포 근거·산출물·자원·중단 작업 상태를 읽기
 
 과거 프로세스 기록의 시작 식별자가 누락된 경우에는
 [누락된 프로세스 식별자 정정](docs/process-record-repair.md)의 좁은 owner 전이를 사용한다.
+
+### Git 또는 기본 신뢰 인증서가 갱신된 작업 재개
+
+GitHub 관측이 필요한 대기·차단 작업에서 Git 또는 기본 신뢰 인증서의 파일 내용이
+같은 경로에서 바뀌었다면, 정확한 변경에 대한 승인과 독립 검토를 받아 한 번 결속할 수 있다.
+이전에 [GitHub 관측기를 복구한 작업](docs/task-completion.md#새-프로세스와-세션에서-이어가기)도
+그 검토 근거와 작업 범위를 유지한다. 기존 관측기가 요구한 `CODEX_COMPLETION_GH` 설정을 사용한다.
+
+```sh
+python3 scripts/completion_hook.py recover-observer-runtime --session SESSION --expected-sha256 POINTER_SHA \
+  --evidence /absolute/runtime-evidence.json --evidence-sha256 EVIDENCE_SHA \
+  --review /absolute/runtime-review.json --review-sha256 REVIEW_SHA
+```
+
+- 근거 파일은 `scope_sha256`, `task_id`, `request_digest`, `previous_state_sha256`,
+  승인 원문 참조 `authorization: {path, sha256}`, 변경 목록 `changes`를 담는다.
+  `changes`에는 실제로 바뀐 `git`, `https_ca` 항목만 넣고 각 항목에
+  `{path, previous_sha256, sha256}`를 지정한다. 이전 경로와 SHA는 원래 범위에 고정된 값이다.
+- 독립 검토 파일은 정확히 `{scope_sha256, observer_runtime_recovery_sha256, status: "No Findings"}`다.
+  `observer_runtime_recovery_sha256`는 근거 파일의 SHA와 같으며, 이후 최종 리뷰에도 포함한다.
+- 모든 관측 조건이 검토된 환경과 일치해야 결속된다. 미검토 경로·설정·파일 변경, 이미 검토한 최종
+  입력이 있거나 정리 중인 작업은 거부한다. 결속 뒤에도 기존 상태와 남은 의무를 이어서 처리한다.
