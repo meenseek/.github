@@ -458,9 +458,10 @@ stash는 현재 Git ref를 확인하므로 packed ref와 reflog 없는 ref도 �
 기존 `waiting` pointer의 최신 SHA, 새 범위와 일반 범위 리뷰, 추가 지시 원문,
 독립 delta 리뷰를 함께 전달한다. delta 리뷰는 `previous_scope_sha256`, `scope_sha256`,
 `authorization_sha256`, `previous_state_sha256`, `status: No Findings`를 정확히 묶는다.
-기존 recovery 연결이 있으면 해당 복구 경계를 먼저 해결하며 이를 새 범위로 재해석하지 않는다.
+파일시스템이나 관측기 복구가 결속돼 있으면 기존 복구 경계를 먼저 처리한다.
 기록 manifest가 고정됐거나 cleanup이 시작됐으면 해당 종료 경계를 먼저 마치며,
-`extend`로 기록 검토를 초기화하지 않는다.
+`extend`로 기록 검토를 초기화하지 않는다. 검토가 결속된 `owner_recovery`와 아래의
+`source_preservation`은 기존 근거를 유지한 채 승계할 수 있다.
 
 ```sh
 python3 scripts/completion_hook.py extend --session SESSION --expected-sha256 POINTER_SHA \
@@ -475,6 +476,13 @@ python3 scripts/completion_hook.py extend --session SESSION --expected-sha256 PO
 현재 자원과 미해결 예약·상태는 그대로 남고, 재개는 별도 `outcome working`으로 수행한다.
 최종 리뷰는 새 scope/result와 함께 전체 `scope_history_sha256`도 묶는다.
 `bind` 교체나 일반 publication으로 이 연결을 대신하지 않는다.
+
+`source_preservation`이 결속돼 있으면 일반 범위 리뷰와 delta 리뷰에 모두 원래 evidence의
+`source_preservation_sha256`를 넣는다. 기존 evidence/review 참조는 각 확장에 그대로
+남고, 검사기는 이력을 따라 첫 승계 직전의 범위에서 검사·owner·시작 관측과 증빙을 대조한다.
+증빙, 원래 사본, 승인과 소유 근거의 정확한 bytes를 확인하며 확장 도중 파일이 생기거나
+사라져도 거부한다. 최신 범위의 최종 리뷰는
+`scope_history_sha256`와 원래 `source_preservation_sha256`를 함께 묶는다.
 
 작업 소유 도구로 승인된 적용·배포·정리를 수행한다. 원격 branch 삭제는 현재 OID lease,
 worktree 정리는 점유·보존 확인과 해당 앱의 archive 경계를 따른다. 다른 작업의 브랜치,

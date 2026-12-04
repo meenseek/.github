@@ -13,5 +13,5 @@ scope SHA는 그대로 남는다. 새 범위는 기존 범위의 항목을 뒤�
 같은 원격의 main이 이후 진전해도 검토한 owner 파일들이 모두 같은 SHA이고, 검토한 main의
 후손이며 현재 local/remote main이 일치할 때만 그 소유 근거를 재사용한다. owner bytes가
 바뀌거나 이 조건이 깨지면 다시 검토해야 한다. 이 판정은 다른 코드 변경의 품질·적용 검사를
-대신하지 않는다. `source_preservation`·`filesystem_recovery`와 확장을 동시에 결합하는
-범위는 넓히지 않으며 기존 복구 경계를 따른다.
+대신하지 않는다. `source_preservation`의 승계는 [후속 범위 연결](task-completion.md#진행-중-확인된-후속-범위-연결)을
+따른다. `filesystem_recovery`가 결속된 작업은 기존 복구 경계를 먼저 처리한다.

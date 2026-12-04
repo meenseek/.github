@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import test_completion_hook as fixture
 
@@ -21,14 +22,17 @@ class ScopeExtensionTests(unittest.TestCase):
         self.f.arm_bind()
         self.f.call('outcome', '--status', 'waiting', '--basis', str(self.f.f.request),
                     '--basis-sha256', self.f.f.ref(self.f.f.request)['sha256'])
+        self.followup()
+
+    def followup(self, key='followup'):
         self.before = json.loads(self.f.state.read_bytes())
-        self.scope = json.loads(self.f.f.scope_path.read_bytes())
-        proof = self.f.records / 'followup-evidence.json'
+        self.scope = c.read_control(self.before['scope'])
+        proof = self.f.records / (key + '-evidence.json')
         self.f.f.write(proof, {'verified': True})
-        self.scope['checks'].append({'id': 'followup', 'category': 'quality', 'kind': 'evidence',
+        self.scope['checks'].append({'id': key, 'category': 'quality', 'kind': 'evidence',
                                     'target': {'path': str(proof), 'assertions': [
                                         {'path': ['verified'], 'equals': True}]}})
-        self.scope['categories']['quality']['checks'].append('followup')
+        self.scope['categories']['quality']['checks'].append(key)
         self.scope['categories']['quality']['not_applicable'] = None
 
     def inputs(self, suffix=""):
@@ -36,7 +40,8 @@ class ScopeExtensionTests(unittest.TestCase):
         target = self.f.records / ('followup-scope' + suffix + '.json')
         f.write(target, self.scope)
         normal = self.f.records / ('followup-review' + suffix + '.json')
-        f.write(normal, c.scope_review_value(f.ref(target), self.before.get('owner_recovery')))
+        preservation = self.before.get('source_preservation')
+        f.write(normal, c.scope_review_value(f.ref(target), self.before.get('owner_recovery'), preservation))
         delta = self.f.records / ('delta-review' + suffix + '.json')
         value = {'previous_scope_sha256': self.before['scope']['sha256'],
                  'scope_sha256': f.ref(target)['sha256'],
@@ -44,11 +49,177 @@ class ScopeExtensionTests(unittest.TestCase):
                  'previous_state_sha256': f.ref(self.f.state)['sha256'], 'status': 'No Findings'}
         if 'owner_recovery' in self.before:
             value['owner_recovery_sha256'] = self.before['owner_recovery']['evidence']['sha256']
+        if preservation:
+            value['source_preservation_sha256'] = preservation['evidence']['sha256']
         f.write(delta, value)
         return ['--scope', str(target), '--scope-sha256', f.ref(target)['sha256'],
                 '--review', str(normal), '--review-sha256', f.ref(normal)['sha256'],
                 '--authorization', str(f.request), '--authorization-sha256', f.ref(f.request)['sha256'],
                 '--delta-review', str(delta), '--delta-review-sha256', f.ref(delta)['sha256']]
+
+    def preserve_source(self, earlier_extension=False):
+        f = self.f.f
+        f.preserved_source_fixture(attach=False, staged=True)
+        self.f.root, self.f.state = f.root, f.state_path
+        if earlier_extension:
+            self.followup('before-preservation')
+            self.f.call('extend', *self.inputs('-before-preservation'))
+        f.scope_ref = json.loads(self.f.state.read_bytes())['scope']
+        self.preservation_basis = f.root / 'independent-owner-basis.txt'
+        self.preservation_basis.write_text('Synthetic independent owner basis.\n')
+        self.preservation_authorization = f.root / 'preservation-authorization.txt'
+        self.preservation_authorization.write_text('Synthetic preservation authorization.\n')
+        f.preservation['previous_state_sha256'] = f.ref(self.f.state)['sha256']
+        f.preservation['scope_sha256'] = f.scope_ref['sha256']
+        f.preservation['authorization'] = f.ref(self.preservation_authorization)
+        f.preservation['files'][0]['basis'] = [f.ref(self.preservation_basis)]
+        f.write_preservation()
+        f.preservation_call()
+        self.followup()
+
+    def test_source_preservation_survives_two_extensions_after_an_earlier_unrelated_extension(self):
+        self.preserve_source(earlier_extension=True)
+        f = self.f.f
+        binding = self.before['source_preservation']
+        originals = {path: path.read_bytes() for path in (f.preservation_path, f.preservation_review, f.snapshot)}
+        index = (f.repo / '.git/index').read_bytes()
+        self.f.call('extend', *self.inputs())
+        self.followup('second-extension')
+        self.f.call('extend', *self.inputs('-second'))
+        state = json.loads(self.f.state.read_bytes())
+        self.assertEqual(state['source_preservation'], binding)
+        self.assertEqual([row.get('source_preservation') for row in state['scope_history']], [None, binding, binding])
+        self.assertEqual(state['scope_history'][1]['scope'], f.scope_ref)
+        self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+        self.publish_result()
+        self.assertTrue(self.f.call('complete')['complete'])
+        self.assertFalse(self.f.state.exists())
+        self.assertEqual((f.repo / '.git/index').read_bytes(), index)
+
+    def test_source_preservation_extension_refuses_scope_tamper(self):
+        self.preserve_source()
+        before = self.f.state.read_bytes()
+        original = copy.deepcopy(self.scope)
+        for mutate in (
+            lambda scope: scope['checks'][0]['target']['files'].remove('README.md'),
+            lambda scope: scope['owners'][0]['original']['snapshot'].update(sha256='a' * 64),
+            lambda scope: next(iter(scope['baseline']['repositories'].values()))['dirty_bytes'].clear(),
+        ):
+            self.scope = copy.deepcopy(original)
+            mutate(self.scope)
+            self.assertIn('scope extension', self.f.call('extend', *self.inputs(), ok=False)['error'])
+            self.assertEqual(self.f.state.read_bytes(), before)
+        self.scope = original
+        self.f.call('extend', *self.inputs())
+        self.followup('second-extension')
+        before = self.f.state.read_bytes()
+        self.scope['checks'][-2]['target']['assertions'][0]['equals'] = 1
+        self.assertIn('original checks', self.f.call('extend', *self.inputs('-second'), ok=False)['error'])
+        self.assertEqual(self.f.state.read_bytes(), before)
+
+    def test_source_preservation_extension_refuses_tampered_evidence_even_if_stored(self):
+        self.preserve_source()
+        f = self.f.f
+        args = self.inputs()
+        before = self.f.state.read_bytes()
+        for target in (f.preservation_path, f.preservation_review, f.snapshot,
+                       self.preservation_basis, self.preservation_authorization):
+            with self.subTest(target=target.name):
+                original = target.read_bytes()
+                target.write_bytes(original + b' ')
+                answer = self.f.call('extend', *args, ok=False)
+                self.assertIn('source preservation bytes changed', answer['error'])
+                self.assertEqual(self.f.state.read_bytes(), before)
+                target.write_bytes(original)
+        self.f.call('extend', *args)
+
+    def test_source_preservation_extension_rechecks_live_references_before_publication(self):
+        self.preserve_source()
+        args = self.inputs()
+        before = self.f.state.read_bytes()
+        capture = c.capture_controls
+
+        target = self.preservation_authorization
+        original = target.read_bytes()
+        for remove in (False, True):
+            def change_after_capture(state, **kwargs):
+                capture(state, **kwargs)
+                if state['scope'] != self.before['scope']:
+                    if remove:
+                        target.unlink()
+                    else:
+                        target.write_bytes(b'Changed during the transition.\n')
+
+            with self.subTest(remove=remove), mock.patch.object(c, 'capture_controls', side_effect=change_after_capture):
+                with mock.patch('builtins.print') as reply:
+                    self.assertEqual(h.main(['--bindings', str(self.f.root), 'extend', '--session',
+                        self.before['session_id'], '--expected-sha256', c.sha(before), *args]), 2)
+                self.assertIn('source preservation', json.loads(reply.call_args.args[0])['error'])
+                self.assertEqual(self.f.state.read_bytes(), before)
+            target.write_bytes(original)
+
+    def test_source_preservation_extension_rejects_stale_pointer(self):
+        self.preserve_source()
+        args = self.inputs()
+        previous = self.f.f.ref(self.f.state)['sha256']
+        self.f.call('reserve', '--id', 'concurrent-resource', *self.f.basis())
+        before = self.f.state.read_bytes()
+        done = subprocess.run([sys.executable, '-I', str(fixture.SCRIPT), '--bindings', str(self.f.root),
+                               'extend', '--session', self.before['session_id'], '--expected-sha256', previous,
+                               *args], capture_output=True, timeout=35)
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn('stale pointer', json.loads(done.stdout)['error'])
+        self.assertEqual(self.f.state.read_bytes(), before)
+
+    def test_source_preservation_extension_keeps_recovery_and_cleanup_guards(self):
+        self.preserve_source()
+        args = self.inputs()
+        original = self.f.state.read_bytes()
+        for guard in ('filesystem_recovery', 'github_observer_recovery', 'observer_runtime_recovery', 'record_manifest'):
+            with self.subTest(guard=guard):
+                self.f.f.write(self.f.state, {**self.before, guard: {}})
+                before = self.f.state.read_bytes()
+                self.assertIn('before extending scope', self.f.call('extend', *args, ok=False)['error'])
+                self.assertEqual(self.f.state.read_bytes(), before)
+        self.f.state.write_bytes(original)
+        self.f.call('reserve', '--id', 'still-unknown', *self.f.basis())
+        self.before = json.loads(self.f.state.read_bytes())
+        self.f.call('extend', *self.inputs())
+        self.publish_result()
+        answer = self.f.call('inspect', ok=False)
+        self.assertIn('resource:still-unknown', [item['id'] for item in answer['failures']])
+        self.f.f.git('add', 'README.md')  # Stage previously unstaged foreign regions.
+        answer = self.f.call('inspect', ok=False)
+        self.assertIn('source', [item['id'] for item in answer['failures']])
+        self.assertTrue(self.f.state.exists())
+
+    def test_source_preservation_extension_rejects_review_and_history_replacements(self):
+        self.preserve_source()
+        f = self.f.f
+        before = self.f.state.read_bytes()
+        for name, flag in [('followup-review.json', '--review-sha256'),
+                           ('delta-review.json', '--delta-review-sha256')]:
+            args = self.inputs()
+            path = self.f.records / name
+            review = json.loads(path.read_bytes())
+            review.pop('source_preservation_sha256')
+            f.write(path, review)
+            args[args.index(flag) + 1] = f.ref(path)['sha256']
+            self.f.call('extend', *args, ok=False)
+            self.assertEqual(self.f.state.read_bytes(), before)
+        self.f.call('extend', *self.inputs())
+        self.publish_result()
+        state = json.loads(self.f.state.read_bytes())
+        missing = {key: value for key, value in state.items() if key != 'source_preservation'}
+        f.write(self.f.state, missing)
+        with self.assertRaisesRegex(c.CompletionError, 'scope history binding'):
+            c.draft_result(state['scope'], state_path=self.f.state)
+        for replacement in ({}, {**state['source_preservation'], 'review': {'path': str(f.request), 'sha256': 'a' * 64}}):
+            f.write(self.f.state, {**state, 'source_preservation': replacement})
+            self.assertIn('scope history binding', self.f.call('inspect', ok=False)['error'])
+        state['scope_history'][0].pop('source_preservation')
+        f.write(self.f.state, state)
+        self.assertIn('exact authorized delta', self.f.call('inspect', ok=False)['error'])
 
     def recover_snapshot_owner(self, suffix=""):
         f = self.f.f
@@ -296,6 +467,8 @@ class ScopeExtensionTests(unittest.TestCase):
                     '--basis-sha256', self.f.f.ref(self.f.f.request)['sha256'])
         state = json.loads(self.f.state.read_bytes())
         result = c.draft_result(state['scope'])
+        if 'source_preservation' in state:
+            result['exceptions'] = self.f.f.result['exceptions']
         output = self.f.records / 'extended-result.json'
         review = self.f.records / 'extended-final-review.json'
         self.f.f.write(output, result)
@@ -304,6 +477,8 @@ class ScopeExtensionTests(unittest.TestCase):
                  'scope_history_sha256': c.sha(c.canonical(state['scope_history'])), 'status': 'No Findings'}
         if 'owner_recovery' in state:
             value['owner_recovery_sha256'] = state['owner_recovery']['evidence']['sha256']
+        if 'source_preservation' in state:
+            value['source_preservation_sha256'] = state['source_preservation']['evidence']['sha256']
         self.f.f.write(review, value)
         self.f.call('finalize', '--result', str(output), '--review', str(review),
                     '--review-sha256', self.f.f.ref(review)['sha256'])

@@ -1039,15 +1039,30 @@ def owner_recovery_step(scope_ref, scope, evidence, *, historical, state, active
     return recovered
 
 
-def source_preservation(scope_ref, scope, binding):
+def source_preservation(scope_ref, scope, binding, *, observed_paths=None):
     """Bind exact pre-existing foreign regions without replacing source obligations."""
+    if observed_paths is None:
+        observed_paths = {}
+
+    def preserved_bytes(ref):
+        # Missing records can use durable controls. Verify surviving files on disk.
+        fields(ref, ("path", "sha256"))
+        filename, expected = path(ref["path"]), digest(ref["sha256"])
+        present = os.path.lexists(filename)
+        if observed_paths.setdefault(filename, present) != present:
+            raise CompletionError("source preservation file presence changed: " + str(filename))
+        raw = raw_file(filename) if present else control_bytes(filename, expected)
+        if sha(raw) != expected:
+            raise CompletionError("source preservation bytes changed: " + str(filename))
+        return raw
+
     fields(binding, ("evidence", "review"))
-    evidence = read_control(binding["evidence"])
+    evidence = decode(preserved_bytes(binding["evidence"]))
     fields(evidence, ("scope_sha256", "task_id", "session_id", "previous_state_sha256", "authorization", "reason", "files"))
     if (evidence["scope_sha256"], evidence["task_id"], evidence["session_id"]) != (scope_ref["sha256"], scope["task_id"], scope["session_id"]):
         raise CompletionError("source preservation differs from the frozen scope/task/session")
-    digest(evidence["previous_state_sha256"]); control_reference(evidence["authorization"]); text(evidence["reason"])
-    if read_control(binding["review"]) != {"scope_sha256": scope_ref["sha256"],
+    digest(evidence["previous_state_sha256"]); preserved_bytes(evidence["authorization"]); text(evidence["reason"])
+    if decode(preserved_bytes(binding["review"])) != {"scope_sha256": scope_ref["sha256"],
             "source_preservation_sha256": binding["evidence"]["sha256"], "status": "No Findings"}:
         raise CompletionError("source preservation requires review of the exact scope and evidence")
     files = evidence["files"]
@@ -1056,7 +1071,9 @@ def source_preservation(scope_ref, scope, binding):
     preserved = {}
     for entry in files:
         fields(entry, ("check_id", "file", "owner", "basis", "ranges"))
-        text(entry["owner"]); control_refs(entry["basis"])
+        text(entry["owner"])
+        for ref in control_refs(entry["basis"]):
+            preserved_bytes(ref)
         selected = [check for check in scope["checks"] if check["id"] == entry["check_id"] and check["kind"] == "git_source"]
         if len(selected) != 1 or selected[0]["category"] != "source":
             raise CompletionError("preservation requires an existing source obligation")
@@ -1078,7 +1095,7 @@ def source_preservation(scope_ref, scope, binding):
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
             raise CompletionError("preservation requires the captured main revision")
         base = git(repo, "show", "--no-ext-diff", "--no-textconv", revision + ":" + filename)
-        original = control_bytes(owner["original"]["snapshot"]["path"], owner["original"]["snapshot"]["sha256"])
+        original = preserved_bytes(owner["original"]["snapshot"])
         if sha(original) != owner["sha256"]:
             raise CompletionError("preserved original owner bytes changed")
         ranges = entry["ranges"]
@@ -1112,6 +1129,21 @@ def source_preservation(scope_ref, scope, binding):
             raise CompletionError("starting index has undeclared changes outside preserved regions")
         preserved.setdefault(entry["check_id"], {})[filename] = {"working": pairs, "index": staged, "mode": mode}
     return preserved
+
+
+def carried_source_preservation(scope_ref, scope, state, history, *, observed_paths=None):
+    if "source_preservation" not in state:
+        return {}
+    binding = state["source_preservation"]
+    origin = next((step["scope"] for step in history if "source_preservation" in step), None)
+    if origin is None:
+        return source_preservation(scope_ref, scope, binding, observed_paths=observed_paths)
+    original = read_control(origin)
+    # History has verified these prefixes. Use the active observation's device
+    # identities if a reviewed filesystem recovery was applied after extension.
+    original = {**scope, "checks": scope["checks"][:len(original["checks"])],
+                "owners": scope["owners"][:len(original["owners"])]}
+    return source_preservation(origin, original, binding, observed_paths=observed_paths)
 
 
 def index_source_bytes(repo, entries):
@@ -1420,17 +1452,19 @@ def validate_record_root(scope):
 def additive_scope(previous, current):
     """A follow-up can add obligations, never replace their original meaning."""
     mutable = {"owners", "checks", "repositories", "artifact_roots", "baseline", "categories"}
-    if set(previous) != set(current) or any(previous[k] != current[k] for k in previous.keys() - mutable):
+    if set(previous) != set(current) or any(
+            canonical(previous[k]) != canonical(current[k]) for k in previous.keys() - mutable):
         raise CompletionError("scope extension changed the original identity, request or environment")
     for name in ("owners", "checks", "repositories", "artifact_roots"):
-        if current[name][:len(previous[name])] != previous[name]:
+        if canonical(current[name][:len(previous[name])]) != canonical(previous[name]):
             raise CompletionError("scope extension must preserve the original " + name)
     for name in ("repositories", "artifact_roots"):
-        if any(current["baseline"][name].get(k) != v for k, v in previous["baseline"][name].items()):
+        if any(canonical(current["baseline"][name].get(k)) != canonical(v)
+               for k, v in previous["baseline"][name].items()):
             raise CompletionError("scope extension changed the starting inventory")
     for name, category in previous["categories"].items():
         if not category["checks"] and not current["categories"][name]["checks"]:
-            if current["categories"][name] != category:
+            if canonical(current["categories"][name]) != canonical(category):
                 raise CompletionError("scope extension changed an existing N/A decision")
     if len(current["checks"]) <= len(previous["checks"]):
         raise CompletionError("scope extension adds no obligations")
@@ -1438,10 +1472,12 @@ def additive_scope(previous, current):
         raise CompletionError("scope extension duplicated an owner")
 
 
-def scope_review_value(scope_ref, recovery=None):
+def scope_review_value(scope_ref, recovery=None, preservation=None):
     value = {"scope_sha256": scope_ref["sha256"], "status": "No Findings"}
     if recovery is not None:
         value["owner_recovery_sha256"] = digest(recovery["evidence"]["sha256"])
+    if preservation is not None:
+        value["source_preservation_sha256"] = digest(preservation["evidence"]["sha256"])
     return value
 
 
@@ -1450,15 +1486,16 @@ def scope_history(scope_ref, state):
     if not isinstance(history, list):
         raise CompletionError("expected scope history list")
     contexts = {}
+    preservation = None
     for index, step in enumerate(history):
         fields(step, ("scope", "review", "authorization", "delta_review", "previous_state_sha256",
-                      "result", "final_review"), ("owner_recovery",))
+                      "result", "final_review"), ("owner_recovery", "source_preservation"))
         digest(step["previous_state_sha256"])
         prior = read_control(step["scope"])
         contexts[step["scope"]["sha256"]] = (step["scope"], prior)
         normal = read_control(step["review"])
         carried = history[index - 1].get("owner_recovery") if index else None
-        if normal != scope_review_value(step["scope"], carried):
+        if normal != scope_review_value(step["scope"], carried, preservation):
             raise CompletionError("scope history lost its original independent review")
         control_reference(step["authorization"])
         for key in ("result", "final_review"):
@@ -1482,10 +1519,25 @@ def scope_history(scope_ref, state):
                 raise CompletionError("extension recovery belongs to an unverified ancestor")
             owner_recovery_header(*context, binding)
             expected["owner_recovery_sha256"] = binding["evidence"]["sha256"]
+        if "source_preservation" in step:
+            binding = step["source_preservation"]
+            fields(binding, ("evidence", "review"))
+            if preservation is None:
+                evidence = read_control(binding["evidence"])
+                if evidence.get("scope_sha256") != step["scope"]["sha256"]:
+                    raise CompletionError("source preservation belongs to a different scope history step")
+            elif binding != preservation:
+                raise CompletionError("scope extension changed its source preservation binding")
+            preservation = binding
+            expected["source_preservation_sha256"] = binding["evidence"]["sha256"]
+        elif preservation is not None:
+            raise CompletionError("scope extension lost its source preservation binding")
         if read_control(step["delta_review"]) != expected:
             raise CompletionError("scope extension review differs from the exact authorized delta")
     if any("owner_recovery" in step for step in history) and "owner_recovery" not in state:
         raise CompletionError("scope extension lost its owner recovery binding")
+    if preservation is not None and preservation != state.get("source_preservation"):
+        raise CompletionError("active source preservation differs from the scope history binding")
     return history
 
 
@@ -1719,15 +1771,17 @@ def _draft_result(scope_ref, expectations=None):
     recovery = None
     state_raw = raw_file(state_location(scope)) if path(state_location(scope)).is_file() else None
     state = decode(state_raw) if state_raw is not None else {}
-    if "owner_recovery" in state or "source_preservation" in state:
+    bound_history = state.keys() & {"owner_recovery", "source_preservation", "scope_history"}
+    if bound_history:
         if (state.get("task_id"), state.get("intent"), state.get("scope")) != (scope["task_id"], "closure", scope_ref):
             raise CompletionError("current resource pointer differs from frozen task")
     scope = filesystem_scope(scope_ref, scope, state)
     if "owner_recovery" in state:
         recovery = owner_recovery(scope_ref, scope, state["owner_recovery"], state=state)
     checks = validate_scope(scope, recovery, resources=state.get("resources", ()))
-    if "source_preservation" in state:
-        source_preservation(scope_ref, scope, state["source_preservation"])
+    preservation_paths = {}
+    carried_source_preservation(scope_ref, scope, state, scope_history(scope_ref, state),
+                                observed_paths=preservation_paths)
     planned = {(ref["original"]["repository"], ref["original"]["file"])
                for ref in scope["owners"] if "original" in ref}
     expectations = {} if expectations is None else decode(canonical(expectations))
@@ -1780,11 +1834,11 @@ def _draft_result(scope_ref, expectations=None):
     control_reference(scope_ref); control_reference(scope["request"])
     if recovery:
         owner_recovery(scope_ref, scope, state["owner_recovery"], state=state)
-    if "source_preservation" in state:
-        source_preservation(scope_ref, scope, state["source_preservation"])
-    if recovery or "source_preservation" in state:
+    if bound_history:
+        carried_source_preservation(scope_ref, scope, state, scope_history(scope_ref, state),
+                                    observed_paths=preservation_paths)
         if raw_file(state_location(scope)) != state_raw:
-            raise CompletionError("recovery binding changed during candidate collection")
+            raise CompletionError("scope or recovery binding changed during candidate collection")
     current_owners(scope["owners"], updates, recovery)
     result = {"scope_sha256": scope_ref["sha256"], "checks": values, "exceptions": {}}
     if updates:
@@ -2058,12 +2112,13 @@ def _check_scope(scope_ref, result_path, *, task_id=None, request_digest=None, r
     if (state["task_id"], state["intent"], state["scope"]) != (scope["task_id"], "closure", scope_ref):
         raise CompletionError("current resource pointer differs from frozen task")
     scope, resources = filesystem_view(scope_ref, scope, state)
-    scope_history(scope_ref, state)
+    history = scope_history(scope_ref, state)
     resolved = reservation_resolutions(scope, state)
     protect_bound_records(scope, state, location, resources, observing=True)
     recovery = owner_recovery(scope_ref, scope, state["owner_recovery"], state=state) if "owner_recovery" in state else None
     checks = validate_scope(scope, recovery, resources=resources)
-    preserved = source_preservation(scope_ref, scope, state["source_preservation"]) if "source_preservation" in state else {}
+    preservation_paths = {}
+    preserved = carried_source_preservation(scope_ref, scope, state, history, observed_paths=preservation_paths)
     if workspace is not None and scope["environment"]["workspace"] != str(path(workspace)):
         raise CompletionError("observer workspace differs from host")
     if task_id is not None and scope["task_id"] != task_id:
@@ -2098,9 +2153,9 @@ def _check_scope(scope_ref, result_path, *, task_id=None, request_digest=None, r
         raise CompletionError("task is waiting or stopped, not completed")
     selected_review = control_reference(review_ref if review_ref is not None else state["review"])
     reviewed = read_control(selected_review)
-    history = state.get("scope_history", [])
-    carried = history[-1].get("owner_recovery") if history else None
-    if reviewed != scope_review_value(scope_ref, carried):
+    last_step = history[-1] if history else {}
+    if reviewed != scope_review_value(scope_ref, last_step.get("owner_recovery"),
+                                      last_step.get("source_preservation")):
         raise CompletionError("scope review does not cover these exact scope bytes")
     selected_final = control_reference(final_review_ref if final_review_ref is not None else state["final_review"])
     reviewed_final = read_control(selected_final)
@@ -2197,7 +2252,9 @@ def _check_scope(scope_ref, result_path, *, task_id=None, request_digest=None, r
     filesystem_scope(scope_ref, read_control(scope_ref), state)
     control_reference(scope_ref); control_reference(scope["request"])
     if recovery: owner_recovery(scope_ref, scope, state["owner_recovery"], state=state)
-    if preserved: source_preservation(scope_ref, scope, state["source_preservation"])
+    if preserved:
+        carried_source_preservation(scope_ref, scope, state, scope_history(scope_ref, state),
+                                    observed_paths=preservation_paths)
     current_owners(scope["owners"], result.get("owner_updates", {}), recovery); control_reference(selected_review)
     control_reference(selected_final)
     if "record_root" in scope and expected_review["record_inventory_sha256"] != checked_record_inventory(scope, state, selected_final["path"]):
