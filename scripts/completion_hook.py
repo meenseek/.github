@@ -558,12 +558,18 @@ def adopt_session(filename, state, before, args):
 def extend_scope(state, before, filename, args):
     if state["scope"] is None or state["outcome"] != "waiting":
         raise c.CompletionError("scope extension requires the existing waiting binding")
-    if any(name in state for name in c.RECOVERY_BINDINGS if name != "owner_recovery"):
+    if any(name in state for name in c.RECOVERY_BINDINGS if name not in {"owner_recovery", "source_preservation"}):
         raise c.CompletionError("resolve the existing recovery boundary before extending scope")
     if "cleanup" in state or "record_manifest" in state:
         raise c.CompletionError("reviewed record cleanup must finish before extending scope")
     c.control_reference(state.get("status_basis"))
     old_scope = c.read_control(state["scope"])
+    preservation = state.get("source_preservation")
+    preservation_paths = {}
+    preserved = (c.carried_source_preservation(state["scope"], old_scope, state,
+                                               c.scope_history(state["scope"], state),
+                                               observed_paths=preservation_paths)
+                 if "source_preservation" in state else {})
     new_ref = c.control_reference({"path": args.scope, "sha256": args.scope_sha256})
     new_scope = c.read_control(new_ref)
     c.additive_scope(old_scope, new_scope)
@@ -576,7 +582,7 @@ def extend_scope(state, before, filename, args):
     c.protect_retained_files(new_scope["checks"], added_checks)
     c.protect_retained_files(added_checks, [*old_scope["checks"], *state["resources"]])
     normal = c.control_reference({"path": args.review, "sha256": args.review_sha256})
-    if c.read_control(normal) != c.scope_review_value(new_ref, state.get("owner_recovery")):
+    if c.read_control(normal) != c.scope_review_value(new_ref, state.get("owner_recovery"), preservation):
         raise c.CompletionError("scope review does not cover the extended scope")
     # Capture the old final verdict before invalidating it for the added work.
     c.capture_controls(state, location=filename)
@@ -588,13 +594,19 @@ def extend_scope(state, before, filename, args):
                        if state["result_path"] else None), "final_review": state["final_review"]}
     if "owner_recovery" in state:
         step["owner_recovery"] = state["owner_recovery"]
+    if preservation is not None:
+        step["source_preservation"] = preservation
     proposed = {**state, "scope": new_ref, "review": normal,
                 "scope_history": [*state.get("scope_history", []), step],
                 "result_path": None, "final_review": None}
-    c.scope_history(new_ref, proposed)
+    history = c.scope_history(new_ref, proposed)
     if recovery is not None and c.owner_recovery(new_ref, new_scope, proposed["owner_recovery"], state=proposed) != recovery:
         raise c.CompletionError("owner recovery changed while extending scope")
     c.protect_bound_records(new_scope, proposed, filename, proposed["resources"])
+    c.capture_controls(proposed, location=filename)
+    if preserved and c.carried_source_preservation(new_ref, new_scope, proposed, history,
+                                                   observed_paths=preservation_paths) != preserved:
+        raise c.CompletionError("source preservation changed while extending scope")
     return proposed
 
 
@@ -1100,7 +1112,7 @@ def main(argv=None):
                         if args.command == "outcome":
                             c.remember_control(state, state["status_basis"], c.control_bytes(
                                 state["status_basis"]["path"], state["status_basis"]["sha256"]))
-                        else:
+                        elif args.command != "extend":  # extend_scope captures before its final live recheck.
                             c.capture_controls(state, location=filename, observing=args.command == "finalize")
                         answer = replace(filename, state, before)
         print(c.canonical(answer).decode()); return 0
