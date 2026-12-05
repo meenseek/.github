@@ -367,6 +367,81 @@ class GitHubBoundaryTests(unittest.TestCase):
                 self.assertIs(row["branch_protection"]["head_changed"], True)
                 self.assertEqual(row["branch_protection"]["current_commit"], new_head)
 
+    def test_inventory_reread_checks_bulk_and_selected_default_identity_after_runs(self):
+        ci = ".github/workflows/ci.yml"
+        head = "a" * 40
+        repo = repository()
+        files = {("product", head, "README.md"): (blob(f"## 연결과 검증\nCI: [CI]({ci})"), None),
+                 ("product", head, ci): (blob("name: CI"), None),
+                 ("product", head, ".github/workflows"): (
+                     {"__typename": "Tree", "entries": [{"type": "blob", "name": "ci.yml"}]}, None)}
+        github = MemoryGitHub([repo], files)
+        run = {"id": 1, "path": ci, "event": "push", "head_sha": head, "head_branch": "main",
+               "status": "completed", "conclusion": "success"}
+        switched_default = {**repo, "defaultBranchRef": {"name": "stable", "target": {"oid": head}}}
+        moved_commit = {**repo, "defaultBranchRef": {"name": "main", "target": {"oid": "b" * 40}}}
+        cases = [
+            (None, [moved_commit], "changed"),
+            ("product", [switched_default], "changed"),
+            ("product", [{**repo, "databaseId": 9}], "unknown"),
+            ("product", module.ReadError("reread denied"), "unknown"),
+            ("product", module.ReadError("later page denied", [repo]), "confirmed"),
+            ("product", module.ReadError("ambiguous pages", [repo, moved_commit]), "unknown"),
+            ("product", [repo], "confirmed"),
+        ]
+        for selected, latest, verdict in cases:
+            with self.subTest(selected=selected, verdict=verdict, latest=latest):
+                reads = []
+
+                def observed_runs(*args):
+                    reads.append("runs")
+                    return [run]
+
+                def inventory(*args):
+                    reads.append("inventory")
+                    if len(reads) == 1:
+                        return [repo]
+                    if isinstance(latest, Exception):
+                        raise latest
+                    return latest
+
+                with patch.object(github, "inventory", side_effect=inventory), \
+                     patch.object(github, "runs", side_effect=observed_runs):
+                    row = module.check("meenseek", github, selected)["repositories"][0]
+                self.assertEqual(reads, ["inventory", "runs", "inventory"])
+                self.assertEqual(row["default_head"]["status"], verdict)
+                status = "confirmed" if verdict == "confirmed" else "unknown"
+                self.assertEqual(row["ci"]["status"], status)
+                self.assertEqual(row["structure"]["status"], status)
+                self.assertEqual(row["ci"]["workflows"][0]["run"]["head_sha"], head)
+                if selected:
+                    self.assertEqual(row["branch_protection"]["status"], "unknown")
+                if verdict != "confirmed":
+                    attestation = module.local_verification(row, Path("unused"), Path("unused"))
+                    self.assertEqual(attestation["status"], "unknown")
+
+    def test_floating_cross_repository_links_require_current_target_default(self):
+        source, target = repository(), repository("target", 2)
+        head = "a" * 40
+        files = {
+            ("product", head, "README.md"): (blob(
+                "## 연결과 검증\n"
+                "[Relative](../target/contract.md)\n"
+                "[Default](https://github.com/meenseek/target/blob/main/contract.md)\n"
+                f"[Pinned](https://github.com/meenseek/target/blob/{head}/contract.md)\n"
+            ), None),
+            ("target", head, "contract.md"): (blob("original contract"), None),
+        }
+        github = MemoryGitHub([source, target], files)
+        new_target = {**target, "defaultBranchRef": {"name": "main", "target": {"oid": "b" * 40}}}
+        with patch.object(github, "inventory", side_effect=([source, target], [source, new_target])):
+            row = module.check("meenseek", github, "product")["repositories"][0]
+        self.assertEqual([link["status"] for link in row["references"]], ["unknown", "unknown", "confirmed"])
+        self.assertEqual([link["source"]["commit"] for link in row["references"]], [head] * 3)
+        self.assertEqual(row["default_head"]["status"], "confirmed")
+        self.assertEqual(row["structure"]["status"], "unknown")
+        self.assertEqual(row["ci"]["status"], "absent")
+
     def test_ci_discovery_survives_missing_contract_and_selected_check_uses_one_run_read(self):
         repo = repository()
         ci_path = ".github/workflows/test.yml"

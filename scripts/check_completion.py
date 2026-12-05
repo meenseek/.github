@@ -1932,7 +1932,7 @@ def observe(check, expected, *, preserved=None, owners=(), recovery=None, record
         if revision_key not in value or health_key not in value:
             raise CompletionError("running revision or health field missing")
         actual = {"revision": value[revision_key], "health": value[health_key]}
-        if actual != expected:
+        if actual != expected or type(actual["health"]) is not type(expected["health"]):
             raise CompletionError("running revision or health differs")
         return actual
     if kind == "git_source":

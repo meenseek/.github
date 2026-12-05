@@ -2,6 +2,7 @@
 """Read-only repository, contract-reference, and reviewed verification checks."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import posixpath
@@ -287,6 +288,7 @@ def display_target(target):
 
 
 def reference(target, repo, source, inventory, org):
+    """Resolve the object lookup and indicate whether the link follows a branch."""
     try:
         parsed = urlsplit(target.strip("<>"))
     except ValueError:
@@ -301,11 +303,11 @@ def reference(target, repo, source, inventory, org):
                 rest = "/".join(parts[3:])
                 for ref in [branch["target"]["oid"], branch["name"]]:
                     if rest.startswith(ref + "/"):
-                        return (owner["name"], branch["target"]["oid"], rest[len(ref) + 1:])
+                        return (owner["name"], branch["target"]["oid"], rest[len(ref) + 1:]), ref == branch["name"]
         return None
     path = unquote(parsed.path)
     if not path:
-        return (repo["name"], repo["defaultBranchRef"]["target"]["oid"], source)
+        return (repo["name"], repo["defaultBranchRef"]["target"]["oid"], source), True
     if path.startswith("/") or "\x00" in path:
         return None
     path = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
@@ -318,7 +320,7 @@ def reference(target, repo, source, inventory, org):
     branch = owner.get("defaultBranchRef")
     if not branch or path.startswith("../"):
         return None
-    return (owner["name"], branch["target"]["oid"], path)
+    return (owner["name"], branch["target"]["oid"], path), True
 
 
 def local_source(repo, root):
@@ -484,8 +486,9 @@ def read_verification(path):
 
 def local_verification(row, result_path, review_path):
     """Check the attestation binding. The reviewer verifies commands and coverage."""
-    if row.get("branch_protection", {}).get("head_changed"):
-        return {"status": "unknown", "reason": "default branch moved during observation"}
+    head = row.get("default_head", {})
+    if head.get("status") != "confirmed":
+        return {"status": "unknown", "reason": head.get("reason", "current default branch is unverified")}
     try:
         result, result_sha = read_verification(result_path)
         review, _ = read_verification(review_path)
@@ -526,6 +529,25 @@ def nonblank(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def default_head_observation(initial, latest):
+    """Judge freshness independently of the optional branch protection read."""
+    original = initial["defaultBranchRef"]
+    if original is None or latest is None or "defaultBranchRef" not in latest:
+        return {"status": "unknown", "reason": "current default branch could not be verified"}
+    branch = latest["defaultBranchRef"]
+    if latest.get("nameWithOwner") != initial["nameWithOwner"] or branch is None:
+        return {"status": "changed", "reason": "repository or its default branch changed during observation"}
+    target = branch.get("target") if isinstance(branch, dict) else None
+    commit = target.get("oid") if isinstance(target, dict) else None
+    if not nonblank(branch.get("name") if isinstance(branch, dict) else None) \
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return {"status": "unknown", "reason": "current default branch could not be verified"}
+    if (branch["name"], commit) != (original["name"], original["target"]["oid"]):
+        return {"status": "changed", "reason": "default branch moved during observation",
+                "current_branch": branch["name"], "current_commit": commit}
+    return {"status": "confirmed", "reason": "default branch and commit matched on reread"}
+
+
 def check(org, github, selected=None, local_root=None):
     report = {"org": org, "checked_at": datetime.now(timezone.utc).isoformat(),
               "environment": "GitHub committed sources; local runtime checks are separate",
@@ -552,6 +574,7 @@ def check(org, github, selected=None, local_root=None):
                 for r in targets if r.get("defaultBranchRef") for path in ["README.md", "AGENTS.md", ".github/workflows"]]
     documents = github.objects(org, requests)
     references = {}
+    cross_repo_branch_links = {}
     ci_references = {}
     for repo in targets:
         branch = repo.get("defaultBranchRef")
@@ -609,11 +632,14 @@ def check(org, github, selected=None, local_root=None):
             row["structure"]["reason"] = "contract has no source references; owner assessment required"
             continue
         for link in links:
-            request = reference(link, repo, source, inventory, org)
+            resolved_link = reference(link, repo, source, inventory, org)
             item = {"target": display_target(link), "status": "unknown"}
-            if request:
+            if resolved_link:
+                request, follows_branch = resolved_link
                 item["source"] = {"repository": request[0], "commit": request[1], "path": request[2]}
                 references.setdefault(request, []).append(item)
+                if follows_branch and request[0] != repo["name"]:
+                    cross_repo_branch_links.setdefault(request[0], []).append(item)
             else:
                 item["reason"] = "native, external, historical or host-specific reference; verify in its own environment"
             row["references"].append(item)
@@ -634,18 +660,41 @@ def check(org, github, selected=None, local_root=None):
                                        ci_references.get(row["id"], []), github, org)
         if selected:
             row["branch_protection"] = branch_protection(repo, github, org)
-            if row["branch_protection"].get("head_changed"):
-                reason = row["branch_protection"]["reason"]
-                row["structure"] = {"status": "unknown", "reason": reason}
-                row["ci"].update(status="unknown", reason=reason)
-                for workflow in row["ci"]["workflows"]:
-                    workflow.update(status="unknown", reason="result belongs to the earlier observed commit")
-                continue
-        if not row["references"]:
+    # Reuse the paginated inventory read for all default refs, after the slower source and Actions reads.
+    latest = []
+    if any(row["commit"] for row in report["repositories"]):
+        try:
+            latest = github.inventory(org)
+        except ReadError as exc:
+            latest = exc.partial
+    ids = Counter(repo["databaseId"] for repo in latest)
+    latest_by_id = {repo["databaseId"]: repo for repo in latest if ids[repo["databaseId"]] == 1}
+    heads = {repo["name"]: default_head_observation(repo, latest_by_id.get(repo["databaseId"]))
+             for repo in targets}
+    for name, links in cross_repo_branch_links.items():
+        owner = inventory[name]
+        head = heads.get(name) or default_head_observation(owner, latest_by_id.get(owner["databaseId"]))
+        if head["status"] != "confirmed":
+            for link in links:
+                link.update(status="unknown", reason="referenced repository default branch is unverified or changed")
+    for row in report["repositories"]:
+        head = heads[row["name"].split("/", 1)[1]]
+        protection = row.get("branch_protection", {})
+        if protection.get("head_changed"):
+            head = {"status": "changed", "reason": protection["reason"]}
+        row["default_head"] = head
+        if not row["commit"] or head["status"] == "confirmed":
+            if row["references"]:
+                statuses = {i["status"] for i in row["references"]}
+                status = "failed" if "failed" in statuses else "unknown" if "unknown" in statuses else "confirmed"
+                row["structure"] = {"status": status, "reason": "reference accessibility only; not repository readiness"}
             continue
-        statuses = {i["status"] for i in row["references"]}
-        status = "failed" if "failed" in statuses else "unknown" if "unknown" in statuses else "confirmed"
-        row["structure"] = {"status": status, "reason": "reference accessibility only; not repository readiness"}
+        row["structure"] = {"status": "unknown", "reason": head["reason"]}
+        row["ci"].update(status="unknown", reason=head["reason"])
+        for workflow in row["ci"]["workflows"]:
+            workflow.update(status="unknown", reason="run evidence is pinned to the initially observed commit")
+        if protection.get("status") in {"present", "absent"}:
+            protection.update(status="unknown", reason=head["reason"])
     report["github_calls"] = github.calls
     return report
 
@@ -661,6 +710,8 @@ def markdown(report):
         lines.append(f"| {row['name']} | {row['structure']['status']} | {row['ci']['status']} | {row['connections']['status']} |")
     for row in report["repositories"]:
         lines.extend(["", f"## {row['name']}", row["structure"]["reason"]])
+        head = row["default_head"]
+        lines.append(f"Default head: {head['status']} — {head['reason']}")
         if "local_verification" in row:
             local = row["local_verification"]
             lines.append(f"Local verification: {local['status']} — {local['reason']}")
