@@ -940,6 +940,14 @@ class CompletionTests(unittest.TestCase):
         expected = {"revision": "reviewed", "health": True}
         with mock.patch.dict(c.os.environ, {"HTTP_PROXY":"http://127.0.0.1:1", "NO_PROXY":""}):
             self.assertEqual(c.observe(definition, expected), expected)
+        for value in (1, 1.0, "true"):
+            with self.subTest(value=value):
+                Handler.value = {"revision": "reviewed", "healthy": value}
+                with self.assertRaisesRegex(c.CompletionError, "revision or health differs"):
+                    c.observe(definition, expected)
+        Handler.value = {"revision": "reviewed", "healthy": "UP"}
+        string_expectation = {"revision": "reviewed", "health": "UP"}
+        self.assertEqual(c.observe(definition, string_expectation), string_expectation)
         Handler.value = {}
         with self.assertRaises(c.CompletionError): c.observe(definition, {"revision": None, "health": None})
         with self.assertRaises(c.CompletionError): c.observe(definition, expected)
