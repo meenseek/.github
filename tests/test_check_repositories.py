@@ -49,6 +49,12 @@ class MemoryGitHub:
     def runs(self, org, repo, commit):
         return []
 
+    def workflow_state(self, org, repo, path):
+        return "active"
+
+    def branch(self, org, repo, name):
+        raise module.ReadError("synthetic branch details not supplied")
+
 
 class RepositoryChecks(unittest.TestCase):
     def test_local_export_verifies_owner_and_does_not_run_document_commands(self):
@@ -284,12 +290,82 @@ class GitHubBoundaryTests(unittest.TestCase):
                                ("path", ".github/workflows/release.yml")]:
                 with patch.dict(run, {key: wrong}):
                     self.assertEqual(observe()["status"], "unknown")
+            with patch.object(github, "workflow_state", return_value="disabled_manually"):
+                inactive = observe()
+                self.assertEqual(inactive["status"], "failed")
+                self.assertEqual(inactive["workflows"][0]["workflow_state"], "disabled_manually")
+                self.assertEqual(inactive["workflows"][0]["run"]["conclusion"], "success")
+            with patch.object(github, "workflow_state", side_effect=module.ReadError("access denied")):
+                unverified = observe()
+                self.assertEqual(unverified["status"], "unknown")
+                self.assertEqual(unverified["workflows"][0]["run"]["conclusion"], "success")
         with patch.object(github, "runs", return_value=[run, {**run, "id": 2, "conclusion": "failure"}]):
             self.assertEqual(observe()["status"], "failed")
         with patch.object(github, "runs", return_value=[run, {**run, "id": 2, "status": "in_progress", "conclusion": None}]):
             self.assertEqual(observe()["status"], "unknown")
         with patch.object(github, "runs", side_effect=module.ReadError("denied")):
             self.assertEqual(observe()["status"], "unknown")
+            with patch.object(github, "workflow_state", return_value="disabled_manually"):
+                self.assertEqual(observe()["status"], "failed")
+
+    def test_workflow_state_reads_declared_path_and_rejects_mismatched_metadata(self):
+        github = module.GitHub()
+        workflow = ".github/workflows/check name.yml"
+        with patch.object(github, "api", return_value={"path": workflow, "state": "active"}) as read:
+            self.assertEqual(github.workflow_state("meenseek", "product", workflow), "active")
+            read.assert_called_once_with("repos/meenseek/product/actions/workflows/check%20name.yml")
+        for invalid in (None, {"path": ".github/workflows/other.yml", "state": "active"},
+                        {"path": workflow, "state": "unrecognized"}):
+            with patch.object(github, "api", return_value=invalid):
+                with self.assertRaises(module.ReadError):
+                    github.workflow_state("meenseek", "product", workflow)
+
+    def test_branch_protection_is_separate_and_requires_the_observed_head(self):
+        repo = repository()
+        github = MemoryGitHub([repo, repository("unselected", 2)])
+        matching = {"name": "main", "commit": {"sha": "a" * 40}, "protected": False}
+        with patch.object(github, "branch", return_value=matching) as read:
+            row = module.check("meenseek", github, "product")["repositories"][0]
+            self.assertEqual(row["branch_protection"]["status"], "absent")
+            self.assertEqual(row["ci"]["status"], "absent")
+            read.assert_called_once_with("meenseek", "product", "main")
+        with patch.object(github, "branch", side_effect=AssertionError("unselected branches are not read")):
+            self.assertNotIn("branch_protection", module.check("meenseek", github)["repositories"][0])
+        with patch.object(github, "branch", return_value={**matching, "protected": True}):
+            self.assertEqual(module.branch_protection(repo, github, "meenseek")["status"], "present")
+        for invalid in ({**matching, "commit": {"sha": "c" * 40}}, {**matching, "name": "topic"},
+                        {**matching, "protected": 1}, None):
+            with patch.object(github, "branch", return_value=invalid):
+                self.assertEqual(module.branch_protection(repo, github, "meenseek")["status"], "unknown")
+        self.assertEqual(module.branch_protection(repo, github, "meenseek")["status"], "unknown")
+
+    def test_hosted_cli_cannot_confirm_a_head_that_moved_during_the_observation(self):
+        ci = ".github/workflows/ci.yml"
+        head, new_head = "a" * 40, "c" * 40
+        files = {("product", head, "README.md"): (blob(f"## 연결과 검증\nCI: [CI]({ci})"), None),
+                 ("product", head, ci): (blob("name: CI"), None),
+                 ("product", head, ".github/workflows"): (
+                     {"__typename": "Tree", "entries": [{"type": "blob", "name": "ci.yml"}]}, None)}
+        github = MemoryGitHub([repository()], files)
+        run = {"id": 1, "path": ci, "event": "push", "head_sha": head, "head_branch": "main",
+               "status": "completed", "conclusion": "success"}
+        branch = {"name": "main", "commit": {"sha": new_head}, "protected": False}
+        for conclusion in ("success", "failure"):
+            with self.subTest(conclusion=conclusion):
+                output = io.StringIO()
+                with patch.object(module, "GitHub", return_value=github), \
+                     patch.object(github, "runs", return_value=[{**run, "conclusion": conclusion}]), \
+                     patch.object(github, "branch", return_value=branch), \
+                     patch.object(module.sys, "argv", ["check", "--repo", "product", "--require-ci"]), redirect_stdout(output):
+                    self.assertEqual(module.main(), 2)
+                row = json.loads(output.getvalue())["repositories"][0]
+                item = row["ci"]["workflows"][0]
+                self.assertEqual(row["ci"]["status"], "unknown")
+                self.assertEqual(item["status"], "unknown")
+                self.assertEqual(item["run"]["conclusion"], conclusion)
+                self.assertEqual(item["run"]["head_sha"], head)
+                self.assertIs(row["branch_protection"]["head_changed"], True)
+                self.assertEqual(row["branch_protection"]["current_commit"], new_head)
 
     def test_ci_discovery_survives_missing_contract_and_selected_check_uses_one_run_read(self):
         repo = repository()
@@ -371,6 +447,12 @@ class GitHubBoundaryTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(row["ci"]["status"], "absent")
                 self.assertEqual(row["local_verification"]["status"], "confirmed")
+
+            moved = {"name": "main", "commit": {"sha": "b" * 40}, "protected": False}
+            with patch.object(github, "branch", return_value=moved):
+                code, row = cli(result)
+                self.assertEqual(code, 2)
+                self.assertEqual(row["local_verification"]["status"], "unknown")
 
             for changes in ({"commit": "b" * 40}, {"repository_id": True}, {"branch": "feature"},
                             {"checks": []}, {"checks": [{**result["checks"][0], "skipped": ["required"]}]},
