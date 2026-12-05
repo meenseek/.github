@@ -10,7 +10,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 
 POLICY = Path(__file__).resolve().parents[1] / "docs/repository-rules.md"
@@ -121,6 +121,19 @@ class GitHub:
             return {"status": "failed", "reason": "organization-wide Actions zero-dollar stop not established"}
         except ReadError as exc:
             return {"status": "unknown", "reason": str(exc)}
+
+    def workflow_state(self, org, repo, path):
+        workflow = quote(posixpath.basename(path), safe="")
+        data = self.api(f"repos/{org}/{repo}/actions/workflows/{workflow}")
+        if not isinstance(data, dict) or data.get("path") != path:
+            raise ReadError("workflow state does not identify the declared workflow")
+        state = data.get("state")
+        if state not in ("active", "disabled_fork", "disabled_inactivity", "disabled_manually", "deleted"):
+            raise ReadError("workflow state could not be assessed")
+        return state
+
+    def branch(self, org, repo, name):
+        return self.api(f"repos/{org}/{repo}/branches/{quote(name, safe='')}")
 
     def runs(self, org, repo, commit):
         """One bounded, paginated read per declared repository, shared by its workflows."""
@@ -357,7 +370,7 @@ def local_source(repo, root):
 
 
 def ci_observation(repo, listing, references, github, org):
-    """Keep discovery, owner selection and exact-commit hosted success distinct."""
+    """An exact-commit pass is historical evidence. Also read the current workflow state."""
     result = {"status": "unknown", "workflow_files": [], "workflows": [],
               "reason": "CI applicability and workflow selection need the owner contract"}
     obj, error = listing
@@ -388,15 +401,17 @@ def ci_observation(repo, listing, references, github, org):
             result.update(status="unknown", reason="declared CI workflow access is unverified")
         return result
     branch = repo["defaultBranchRef"]
+    run_read_error = None
     try:
         runs = github.runs(org, repo["name"], branch["target"]["oid"])
     except ReadError as exc:
-        result["reason"] = str(exc)
-        return result
+        runs = []
+        run_read_error = str(exc)
     for filename in sorted(declared):
         candidates = [r for r in runs if r.get("path") == filename and r.get("event") == "push"
                       and r.get("head_sha") == branch["target"]["oid"] and r.get("head_branch") == branch["name"]]
-        item = {"path": filename, "status": "unknown", "reason": "no main push run for the observed commit"}
+        item = {"path": filename, "status": "unknown", "workflow_state": None,
+                "reason": run_read_error or "no main push run for the observed commit"}
         if candidates:
             run = max(candidates, key=lambda r: (r["id"], r.get("run_attempt", 1)))
             success = run.get("status") == "completed" and run.get("conclusion") == "success"
@@ -405,11 +420,44 @@ def ci_observation(repo, listing, references, github, org):
                         reason="latest exact-commit main push workflow result",
                         run={k: run.get(k) for k in ("id", "run_attempt", "head_sha", "status", "conclusion")},
                         url=f"https://github.com/{org}/{repo['name']}/actions/runs/{run['id']}")
+        try:
+            item["workflow_state"] = github.workflow_state(org, repo["name"], filename)
+        except ReadError as exc:
+            item["workflow_state_reason"] = str(exc)
+            if item["status"] == "confirmed":
+                item.update(status="unknown", reason="successful run, but current workflow state is unverified")
+        else:
+            if item["workflow_state"] != "active":
+                item.update(status="failed", reason="declared CI workflow is currently inactive")
         result["workflows"].append(item)
     statuses = {w["status"] for w in result["workflows"]}
     result.update(status="failed" if "failed" in statuses else "unknown" if "unknown" in statuses else "confirmed",
-                  reason="declared workflow results only; command meaning and runtime readiness need owner review")
+                  reason="declared workflow state and exact-commit run results")
     return result
+
+
+def branch_protection(repo, github, org):
+    """Read GitHub's branch flag without inferring required checks or bypass rules."""
+    branch = repo["defaultBranchRef"]
+    if branch is None:
+        return {"status": "unknown", "reason": "no observed default branch"}
+    try:
+        data = github.branch(org, repo["name"], branch["name"])
+    except ReadError as exc:
+        return {"status": "unknown", "reason": str(exc)}
+    if not isinstance(data, dict) or data.get("name") != branch["name"] or not isinstance(data.get("commit"), dict):
+        return {"status": "unknown", "reason": "branch protection does not identify the observed default branch"}
+    current_commit = data["commit"].get("sha")
+    if not isinstance(current_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", current_commit):
+        return {"status": "unknown", "reason": "branch protection does not identify the current commit"}
+    if current_commit != branch["target"]["oid"]:
+        return {"status": "unknown", "reason": "default branch moved during observation",
+                "head_changed": True, "current_commit": current_commit}
+    if type(data.get("protected")) is not bool:
+        return {"status": "unknown", "reason": "GitHub branch protection flag is unverified"}
+    if data["protected"]:
+        return {"status": "present", "reason": "GitHub reports branch protection. Verify specific required checks and bypass rules separately."}
+    return {"status": "absent", "reason": "GitHub reports the observed default branch as unprotected"}
 
 
 def unique_json_object(pairs):
@@ -436,6 +484,8 @@ def read_verification(path):
 
 def local_verification(row, result_path, review_path):
     """Check the attestation binding. The reviewer verifies commands and coverage."""
+    if row.get("branch_protection", {}).get("head_changed"):
+        return {"status": "unknown", "reason": "default branch moved during observation"}
     try:
         result, result_sha = read_verification(result_path)
         review, _ = read_verification(review_path)
@@ -578,10 +628,19 @@ def check(org, github, selected=None, local_root=None):
             item["reason"] = error or ("source exists at pinned commit; anchors and meaning need native review" if obj
                                       else "declared source absent at pinned commit")
     for row in report["repositories"]:
+        repo = inventory[row["name"].split("/", 1)[1]]
         if row["commit"]:
-            repo = inventory[row["name"].split("/", 1)[1]]
             row["ci"] = ci_observation(repo, documents[(repo["name"], row["commit"], ".github/workflows")],
                                        ci_references.get(row["id"], []), github, org)
+        if selected:
+            row["branch_protection"] = branch_protection(repo, github, org)
+            if row["branch_protection"].get("head_changed"):
+                reason = row["branch_protection"]["reason"]
+                row["structure"] = {"status": "unknown", "reason": reason}
+                row["ci"].update(status="unknown", reason=reason)
+                for workflow in row["ci"]["workflows"]:
+                    workflow.update(status="unknown", reason="result belongs to the earlier observed commit")
+                continue
         if not row["references"]:
             continue
         statuses = {i["status"] for i in row["references"]}
@@ -605,6 +664,9 @@ def markdown(report):
         if "local_verification" in row:
             local = row["local_verification"]
             lines.append(f"Local verification: {local['status']} — {local['reason']}")
+        if "branch_protection" in row:
+            protection = row["branch_protection"]
+            lines.append(f"Branch protection: {protection['status']} — {protection['reason']}")
         lines.extend(["CI: " + row["ci"]["reason"], "Workflow files: " + (", ".join(row["ci"]["workflow_files"]) or "none")])
         for workflow in row["ci"]["workflows"]:
             lines.append(f"- CI {workflow['path']}: {workflow['status']} — {workflow['reason']}")
