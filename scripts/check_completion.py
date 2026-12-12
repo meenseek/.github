@@ -126,10 +126,11 @@ def observe_installation_update(checks, expectations, repositories, preserved):
     try:
         sys.path.insert(0, str(operations))
         spec.loader.exec_module(module)
+        # The installer imports its sibling helpers during verification.
+        store = module.WorkStore(module.DEFAULT_ROOT, read_only=True)
+        module.verify_execution_installation(store)
     finally:
         sys.path[:] = saved_path
-    store = module.WorkStore(module.DEFAULT_ROOT, read_only=True)
-    module.verify_execution_installation(store)
     for source, expected in affected.items():
         if working_source_sha(source) != expected:
             raise CompletionError("Completion sources changed while checking the observation installation")

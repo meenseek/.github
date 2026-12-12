@@ -75,6 +75,8 @@ class CompletionTests(unittest.TestCase):
         marker = operations / ".state/llm-work/enabled.json"
         marker.parent.mkdir(parents=True)
         marker.write_text("stale")
+        (operations / "_test_installation_dependency.py").write_text("CURRENT = 'current'\n")
+        self.addCleanup(sys.modules.pop, "_test_installation_dependency", None)
         observer = operations / "llm_work.py"
         observer.write_text(
             "from pathlib import Path\n"
@@ -83,7 +85,8 @@ class CompletionTests(unittest.TestCase):
             "    def __init__(self, root, *, read_only):\n"
             "        assert read_only\n"
             "def verify_execution_installation(store):\n"
-            "    if (DEFAULT_ROOT / 'enabled.json').read_text() != 'current':\n"
+            "    from _test_installation_dependency import CURRENT\n"
+            "    if (DEFAULT_ROOT / 'enabled.json').read_text() != CURRENT:\n"
             "        raise ValueError('Review and install the current sources')\n"
         )
         filename = "scripts/completion_hook.py"
@@ -101,14 +104,17 @@ class CompletionTests(unittest.TestCase):
         self.result = c.draft_result(self.scope_ref)
         self.write(self.result_path, self.result)
         self.final_review()
+        original_path = sys.path[:]
         with mock.patch.object(c, "__file__", str(self.repo / "scripts/check_completion.py")):
             stale = self.inspect()
+            self.assertEqual(sys.path, original_path)
             self.assertFalse(stale["complete"])
             self.assertEqual(stale["failures"], [{"id": "installation:llm-work",
                                                   "reason": "Review and install the current sources"}])
 
             marker.write_text("current")
             current = self.inspect()
+            self.assertEqual(sys.path, original_path)
             self.assertTrue(current["complete"], current)
             self.assertEqual(current["observed"]["installation:llm-work"]["affected_sources"],
                              [str(source)])
