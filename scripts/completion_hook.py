@@ -2,6 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import errno
 import fcntl
 import importlib.util
 import json
@@ -94,6 +95,15 @@ def measurement_event(payload, explicit_root=None):
             return module.consume_hook(payload, store)
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
+        # Report at intake, including in an already open chat. Don't repeat at
+        # session start, on every tool call, or in a Stop continuation.
+        if payload.get("hook_event_name") == "UserPromptSubmit":
+            # SQLite extended result codes retain the primary code in the low byte.
+            readonly = (getattr(exc, "errno", None) == errno.EROFS or
+                        (getattr(exc, "sqlite_errorcode", 0) & 0xff) == sqlite3.SQLITE_READONLY)
+            reason = ("작업 기록 저장소가 읽기 전용입니다. 디스크 연결 상태를 확인하세요."
+                      if readonly else "작업 기록을 처리하지 못했습니다. 관측 훅의 오류를 확인하세요.")
+            return {"systemMessage": reason + " 이번 요청의 사용량과 도구 실행 기록이 누락될 수 있습니다."}
     return {}
 
 
@@ -450,7 +460,7 @@ def _hook(payload, root=ROOT, measurement_root=None):
                             "complete/unbind에는 현재 목표의 --task-id와 --request-digest를 명시하세요.")
             except (c.CompletionError, OSError, ValueError, TypeError, KeyError) as exc:
                 context += "\n기존 목표 연결 미확인: " + str(exc)[:1000] + ". 이 오류로 다른 독립 작업의 승인 상태를 추정하지 마세요."
-        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+        return {**measured, "hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
     if not filename.exists():
         return {"systemMessage": "정리 완료 검증에 연결되지 않은 세션입니다. 정리 의도가 있으면 먼저 arm/bind 하세요. 미연결 상태는 완료 보증이 아닙니다."}
     try:

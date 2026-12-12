@@ -1,4 +1,5 @@
 import base64
+import errno
 import importlib.util
 from contextlib import redirect_stdout
 import io
@@ -66,6 +67,23 @@ class HookTests(unittest.TestCase):
             result = h.hook(self.payload, root=self.root, measurement_root=self.f.root/'observations')
         self.assertIn('systemMessage', result)
         self.assertNotIn('decision', result)
+
+    def test_measurement_warning_is_safe_and_limited_to_intake(self):
+        sqlite_error = h.sqlite3.OperationalError("sensitive")
+        sqlite_error.sqlite_errorcode = h.sqlite3.SQLITE_READONLY_DBMOVED
+        for error, readonly in [(OSError(errno.EROFS, "sensitive"), True),
+                                (sqlite_error, True), (ValueError("sensitive"), False)]:
+            with self.subTest(error=error), mock.patch.object(h, "measurement_store", side_effect=error):
+                def run(event):
+                    return h.hook({**self.payload, "hook_event_name": event}, self.root,
+                                  measurement_root=self.f.root / "observations")
+                self.assertNotIn("systemMessage", run("SessionStart"))
+                result = run("UserPromptSubmit")
+                self.assertEqual("읽기 전용" in result["systemMessage"], readonly)
+                self.assertNotIn("sensitive", str(result))
+                self.assertNotIn("decision", result)
+                self.assertIn(h.GUIDANCE, result["hookSpecificOutput"]["additionalContext"])
+                self.assertNotIn("사용량", run("Stop").get("systemMessage", ""))
 
     def test_missing_optional_companion_keeps_observation_nonblocking(self):
         with mock.patch.object(h,'__file__',str(self.f.root/'.github/scripts/completion_hook.py')):
