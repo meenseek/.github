@@ -71,8 +71,7 @@ def protect_records(state, filename, resources, *, observing=False, admitting_re
 def measurement_store(explicit_root=None):
     """Optional installed observer; completion authority stays in this module."""
     operations = Path(__file__).resolve().parents[2] / "operations"
-    default = operations / ".state" / "llm-work"
-    if explicit_root is None and not (default / "enabled.json").is_file():
+    if explicit_root is None and not c.has_observation_binding(operations):
         return None
     source = operations / "llm_work.py"
     spec = importlib.util.spec_from_file_location("operations_llm_work", source)
@@ -83,7 +82,10 @@ def measurement_store(explicit_root=None):
         spec.loader.exec_module(module)
     finally:
         sys.path[:] = previous
-    return module, module.WorkStore(explicit_root or default)
+    if explicit_root is not None:
+        return module, module.WorkStore(explicit_root)
+    store = module.configured_store()
+    return (module, store) if store is not None else None
 
 
 def measurement_event(payload, explicit_root=None):

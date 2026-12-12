@@ -21,6 +21,21 @@ spec.loader.exec_module(c)
 
 
 class CompletionTests(unittest.TestCase):
+    def test_selected_observation_binding_still_requires_installation_check(self):
+        owner = self.root / "operations"
+        state = owner / ".state"
+        state.mkdir(parents=True)
+        self.assertFalse(c.has_observation_binding(owner))
+        (state / "observation-location").write_text("local\n")
+        self.assertTrue(c.has_observation_binding(owner))
+        self.assertFalse((state / "llm-work").exists())
+        (state / "observation-location").unlink()
+        (state / "local-observation").mkdir()
+        with self.assertRaisesRegex(ValueError, "Missing selection"):
+            c.has_observation_binding(owner)
+        with mock.patch.object(c, "__file__", str(self.repo / "scripts/check_completion.py")):
+            self.assertIsNone(c.observe_installation_update({}, {}, {}, {}))
+
     def test_work_predicates_reject_failure_missing_fields_and_bool_number_coercion(self):
         report=self.root/'work-observations.json'
         definition={'id':'owner-quality','category':'quality','kind':'evidence','target':{'path':str(report),

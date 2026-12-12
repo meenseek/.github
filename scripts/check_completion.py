@@ -61,13 +61,23 @@ def improvement_observer():
     return module
 
 
+def has_observation_binding(operations):
+    """Avoid loading a sibling checkout unless the user has enabled observation."""
+    state = operations / ".state"
+    try:
+        (state / "observation-location").lstat()
+    except FileNotFoundError:
+        if os.path.lexists(state / "local-observation"):
+            raise ValueError("Missing selection for transferred observation store")
+        return (state / "llm-work/enabled.json").is_file()
+    # The owner validates the selection, including an unavailable local store.
+    return True
+
+
 def observe_installation_update(checks, expectations, repositories, preserved):
     """Recheck observation installation when this task changed its completion scripts."""
     completion = Path(__file__).resolve().parents[1]
     operations = completion.parent / "operations"
-    if not (operations / ".state/llm-work/enabled.json").is_file():
-        return None
-
     sources = {"scripts/check_completion.py", "scripts/completion_hook.py", "scripts/check_improvement.py"}
     affected = {}
     for key, check in checks.items():
@@ -93,6 +103,8 @@ def observe_installation_update(checks, expectations, repositories, preserved):
             raise CompletionError("LLM work installation check needs the captured source baseline")
         raw = git(repo, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
                   "--no-renames", "--name-only", "-z", before, after, "--", *sorted(files))
+        if raw and not affected and not has_observation_binding(operations):
+            return None
         for name in filter(None, raw.split(b"\0")):
             filename = os.fsdecode(name)
             source = str(completion / filename)

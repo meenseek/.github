@@ -22,6 +22,24 @@ h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 
 
 class HookTests(unittest.TestCase):
+    def test_measurement_store_uses_selected_owner_without_archive(self):
+        owner = self.f.root / "operations"
+        state = owner / ".state"
+        state.mkdir(parents=True)
+        (state / "observation-location").write_text("local\n")
+        (owner / "llm_work.py").write_text(
+            "def configured_store(): return 'selected'\n"
+            "def WorkStore(root): return root\n"
+        )
+        with mock.patch.object(h, "__file__", str(self.f.root / ".github/scripts/completion_hook.py")):
+            self.assertEqual(h.measurement_store()[1], "selected")
+            self.assertEqual(h.measurement_store(self.f.root)[1], self.f.root)
+            self.assertFalse((state / "llm-work").exists())
+            (state / "observation-location").unlink()
+            (state / "local-observation").mkdir()
+            event = h.measurement_event({"hook_event_name": "UserPromptSubmit"})
+            self.assertIn("systemMessage", event)
+
     def test_actual_stop_contract_names_missing_work_observations_before_paths(self):
         self.arm_bind(finalize=False)
         answer=h.hook(self.payload,root=self.root,measurement_root=self.f.root/'observations')
