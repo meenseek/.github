@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry pending Codex ledger writes and reviewed cleanup
+ConditionPathExistsGlob=%h/Desktop/.github/.completion/ledger-retry/*.json
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=%h/Desktop
+Environment=CODEX_COMPLETION_GH=%h/.local/bin/gh
+ExecStart=/usr/bin/python3 -I -B %h/Desktop/.github/scripts/completion_hook.py recover-ledger
+TimeoutStartSec=5min

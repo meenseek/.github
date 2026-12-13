@@ -55,6 +55,191 @@ class LedgerNotificationTests(unittest.TestCase):
 
 
 class HookTests(unittest.TestCase):
+    def recovery_fixture(self, component=False):
+        module, store = h.measurement_store(self.f.root / "observations")
+        store.source_roots = [self.f.root]
+        session = self.payload["session_id"]
+        store.bind("business" if component else self.f.seed["task_id"], session, "original",
+                   dict(objective="synthetic", category="implementation", scope="profile",
+                        criterion="verified recovery", owner_ref="fixture"),
+                   completion=self.f.ref(self.state) if component else None)
+        self.enterContext(mock.patch.object(h, "ROOT", self.root))
+        self.enterContext(mock.patch.object(h, "measurement_store", return_value=(module, store)))
+        self.enterContext(mock.patch.object(module, "verify_execution_installation"))
+        self.notify.return_value = True
+        return module, store
+
+    def retries(self):
+        return list((self.root / "ledger-retry").glob("*.json"))
+
+    def queue_cleanup(self, *, after=False, component=False):
+        self.record_fixture()
+        self.arm_bind(finalize=False)
+        module, store = self.recovery_fixture(component)
+        args = ["--bindings", str(self.root), "complete", "--session", self.payload["session_id"],
+                "--expected-sha256", h.c.sha(self.state.read_bytes()), *self.goal_args(),
+                *self.completion_args(), "--work-turn", "original"]
+        with mock.patch.object(store, "finish_cleanup" if after else "remember_cleanup",
+                               side_effect=h.sqlite3.OperationalError("private")), redirect_stdout(io.StringIO()):
+            self.assertEqual(h.main(args), 0 if after else 2)
+        self.assertEqual(self.records.exists(), not after)
+        self.assertEqual(self.state.exists(), not after)
+        self.assertEqual(len(self.retries()), 1)
+        self.notify.reset_mock()
+        return module, store
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_timer_rechecks_and_releases_only_after_writable_then_notifies_once(self):
+        module, store = self.queue_cleanup()
+        with mock.patch.object(h, "measurement_store", side_effect=OSError(errno.EROFS, "private")):
+            h.recover_ledger()
+        self.assertTrue(self.records.exists() and self.state.exists())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        h.recover_ledger()
+        h.recover_ledger()
+        self.assertFalse(self.state.exists() or self.records.exists() or self.retries())
+        self.assertEqual(self.notify.call_args_list.count(mock.call("recovered")), 1)
+        self.assertEqual(store.report()["tasks"][0]["state"], "completed")
+        self.assertFalse(store.report()["pending_cleanup"])
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_failed_desktop_delivery_retries_after_exact_outbox_reconciliation(self):
+        _, store = self.queue_cleanup(after=True)
+        self.notify.return_value = False
+        h.recover_ledger()
+        self.assertFalse(store.report()["pending_cleanup"])
+        self.assertTrue(self.retries())
+        self.notify.return_value = True
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual(self.notify.call_args_list, [mock.call("recovered"), mock.call("recovered")])
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_recovery_preserves_stale_pointer_and_changed_evidence(self):
+        _, store = self.queue_cleanup()
+        original = self.state.read_bytes()
+        self.state.write_bytes(original + b" ")
+        h.recover_ledger()
+        self.assertTrue(self.records.exists() and self.retries())
+        self.state.write_bytes(original)
+        (self.records / "unreviewed").write_bytes(b"preserve")
+        h.recover_ledger()
+        self.assertTrue(self.records.exists() and self.state.exists() and self.retries())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        self.assertEqual(store.report()["tasks"][0]["state"], "working")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_recovery_never_uses_a_different_installation(self):
+        module, store = self.queue_cleanup()
+        module.verify_execution_installation.side_effect = ValueError("changed")
+        h.recover_ledger()
+        self.assertTrue(self.records.exists() and self.state.exists() and self.retries())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+
+    def failed_source(self, *, turn="original"):
+        module, store = self.recovery_fixture()
+        path = self.f.root / "source.jsonl"
+        session = self.payload["session_id"]
+        usage = dict.fromkeys(module.TOKEN_KEYS, 0)
+        usage.update(input_tokens=13, total_tokens=13)
+        receipt = dict(session_id=session, turn_id=turn, response_id="response", usage=usage, turn_token_usage=usage)
+        rows = [("session_meta", {"id": session}), ("event_msg", dict(type="task_started", turn_id=turn)),
+                ("response_item", dict(type="message", content="private message")),
+                ("token_usage_record", receipt), ("event_msg", dict(type="task_complete", turn_id=turn))]
+        path.write_text("".join(json.dumps(dict(type=k, timestamp="2030-01-01T00:00:01Z", payload=p)) + "\n"
+                                for k, p in rows))
+        with mock.patch.object(h, "measurement_store", side_effect=OSError(errno.EROFS, "private error")):
+            for event in ("UserPromptSubmit", "Stop"):
+                h.measurement_event(dict(self.payload, turn_id=turn, transcript_path=str(path),
+                                         hook_event_name=event, prompt="private prompt"))
+        self.assertEqual(len(self.retries()), 1)
+        self.assertNotIn("private", self.retries()[0].read_text())
+        self.notify.reset_mock()
+        return path, store
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_source_catch_up_is_idempotent_even_after_successful_foreground_sync(self):
+        path, store = self.failed_source()
+        with path.open("ab") as stream:
+            stream.write(b"{")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        with path.open("ab") as stream:
+            stream.write(b'"timestamp":"2030-01-01T00:00:02Z"}\n')
+        store.sync(self.payload["session_id"], path)
+        h.recover_ledger()
+        h.recover_ledger()
+        with store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT offset FROM sources").fetchone()[0], path.stat().st_size)
+        self.assertFalse(self.retries())
+        self.assertEqual(self.notify.call_args_list.count(mock.call("recovered")), 1)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_replaced_source_and_unattributed_turn_never_announce_completion(self):
+        path, store = self.failed_source(turn="unbound")
+        old = path.rename(path.with_suffix(".old"))
+        path.write_bytes(old.read_bytes())
+        h.defer_ledger(dict(self.payload, turn_id="unbound", transcript_path=str(path)), source=True)
+        h.recover_ledger()
+        with store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 0)
+        old.replace(path)
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        self.assertEqual(len(store.pending(self.payload["session_id"])["unbound"]), 1)
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        self.notify.assert_called_with("review")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_retry_uses_verified_store_and_exact_explicit_component(self):
+        module, store = self.queue_cleanup(component=True)
+        with mock.patch.object(h, "measurement_store", side_effect=[(module, store), None]) as reopen:
+            h.recover_ledger()
+        self.assertEqual(reopen.call_count, 1)
+        self.assertFalse(self.retries() or self.records.exists() or self.state.exists())
+        self.assertEqual(store.report()["tasks"][0]["state"], "working")
+        self.notify.assert_called_once_with("recovered")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_retry_stopped_callback_preceded_by_hook_and_failed_notice(self):
+        self.stopped_record_fixture()
+        _, store = self.recovery_fixture()
+        args = ["--bindings", str(self.root), "release", "--session", self.payload["session_id"],
+                "--expected-sha256", h.c.sha(self.state.read_bytes()), *self.goal_args(), "--work-turn", "original"]
+        with mock.patch.object(store, "finish_cleanup", side_effect=OSError("offline")), redirect_stdout(io.StringIO()):
+            self.assertEqual(h.main(args), 0)
+        store.reconcile_cleanup()
+        self.notify.reset_mock()
+        self.notify.side_effect = [False, True]
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual(store.report()["tasks"][0]["state"], "stopped")
+        self.assertEqual(self.notify.call_args_list, [mock.call("recovered"), mock.call("recovered")])
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_multiple_turns_preserve_earlier_gap_and_old_chat_cutoff_is_not_an_error(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        old = path.read_text().replace("2030-01", "2020-01", 1)
+        path.write_text(old + json.dumps(dict(type="event_msg", timestamp="2030-01-01T00:00:03Z",
+                                             payload=dict(type="task_started", turn_id="later"))) + "\n")
+        h.defer_ledger(dict(self.payload, turn_id="later", transcript_path=str(path)), source=True)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "original", updates={"issues": ["receipt_gap_or_reset"]})
+            store._turn(db, session, "later", work=self.f.seed["task_id"], binding="explicit")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "original", updates={"issues": []})
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual(self.notify.call_args_list[-1], mock.call("recovered"))
+
     def test_measurement_store_uses_selected_owner_without_archive(self):
         owner = self.f.root / "operations"
         state = owner / ".state"

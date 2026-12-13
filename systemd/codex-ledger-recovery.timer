@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for pending Codex ledger recovery after login
+
+[Timer]
+OnStartupSec=15s
+OnCalendar=*-*-* *:*:00,30
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

@@ -92,9 +92,11 @@ def measurement_store(explicit_root=None):
 
 
 LEDGER_ALERTS = {
-    "record": ("작업 원장 기록 오류", "기록이 빠질 수 있습니다. Codex에 ‘원장 연결과 누락 확인’을 요청하세요."),
-    "hold": ("원장 저장 실패로 정리 보류", "남은 기록을 보존했습니다. Codex에 ‘원장 확인 후 정리 재개’를 요청하세요."),
-    "pending": ("작업 원장 반영 대기", "정리는 끝났지만 기록을 확인하지 못했습니다. Codex에 ‘원장 반영 확인’을 요청하세요."),
+    "record": ("작업 원장 기록 오류", "원본을 보존하세요. 자동 복구가 설치된 환경에서는 원장 연결 후 다시 읽습니다."),
+    "hold": ("원장 저장 실패로 정리 보류", "기록을 보존했습니다. 자동 복구가 설치된 환경에서는 원장 연결 후 정리를 재검사합니다."),
+    "pending": ("작업 원장 반영 대기", "정리는 끝났습니다. 원장 연결 후 저장한 정리 정보를 다시 확인합니다."),
+    "review": ("작업 원장 복구 확인 필요", "자동 복구를 마치지 못했습니다. Codex에 원본과 보류된 정리 확인을 요청하세요."),
+    "recovered": ("작업 원장 복구 완료", "대기 중이던 기록과 요청된 정리의 원장 반영을 확인했습니다."),
 }
 
 
@@ -117,13 +119,15 @@ def notify_ledger(stage):
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                     or info.st_mode & 0o077 or os.pread(fd, 2, 0) not in (b"", b"1")):
                 return
-            if info.st_size and 0 <= time.time() - info.st_mtime < 300:
+            if stage != "recovered" and info.st_size and 0 <= time.time() - info.st_mtime < 300:
                 return
+            icon = "dialog-information" if stage == "recovered" else "dialog-warning"
             sent = subprocess.run(
-                ["/usr/bin/notify-send", "--app-name=Codex", "--icon=dialog-warning", "--print-id", title, body],
+                ["/usr/bin/notify-send", "--app-name=Codex", "--icon=" + icon, "--print-id", title, body],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1)
             if sent.returncode == 0 and sent.stdout.strip().isdigit() and int(sent.stdout) > 0:
                 os.write(fd, b"1")
+                return True
         finally:
             os.close(fd)
     except (OSError, ValueError, TimeoutExpired):
@@ -167,6 +171,8 @@ def measurement_event(payload, explicit_root=None):
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         event = payload.get("hook_event_name")
+        if explicit_root is None and event in {"SessionStart", "UserPromptSubmit", "Stop"}:
+            defer_ledger(payload, source=True)
         # Only the installed observer reports end-of-turn failures to the desktop.
         if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
             if explicit_root is None:
@@ -180,13 +186,13 @@ def measurement_event(payload, explicit_root=None):
     return {}
 
 
-def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=None):
+def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=None, observer=None):
     """Keep the retry inputs until the installed observer has a durable handoff."""
     bound = None
     try:
         if Path(binding_path).parent != ROOT:
             return
-        bound = measurement_store()
+        bound = observer if observer is not None else measurement_store()
         if not bound:
             return
         _, store = bound
@@ -198,19 +204,24 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
             return
         observed = store.finish_cleanup(state["task_id"], answer)
         if observed.get("recorded") is not False:
+            if answer.get("stopped") and state.get("scope"):
+                defer_ledger(state, answer, existing_only=True)
             return observed
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         if preparing:
             if bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
                 raise c.CompletionError(str(exc)) from exc
+            defer_ledger(state, answer, preparing=True)
             notify_ledger("hold")
             raise c.CompletionError(
                 f"작업 원장에 정리 정보를 저장하지 못해 삭제를 보류했습니다 ({type(exc).__name__}). "
-                "원장 쓰기와 업무 연결을 확인한 뒤 현재 pointer SHA와 원래 업무의 "
-                "--work-turn을 지정해 같은 정리 명령을 다시 실행하세요.") from exc
+                "자동 복구가 설치된 환경에서는 재시도합니다. 수동 재개 시 현재 pointer SHA와 원래 업무의 "
+                "--work-turn을 지정하세요.") from exc
         # Deletion already succeeded. The owner can replay the prepared handoff.
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         observed = {"recorded": False, "metadata_pending": True}
+    if state.get("scope"):
+        defer_ledger(state, answer)
     notify_ledger("pending")
     return {**observed, "warning": LEDGER_ALERTS["pending"][1]}
 
@@ -243,6 +254,210 @@ def replace(filename, value, expected):
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
     return {"path": str(filename), "sha256": c.sha(c.raw_file(str(filename)))}
+
+
+RETRY_ERRORS = (c.CompletionError, OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error)
+
+
+def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False):
+    """Store retry coordinates only. Never stage user text, API arguments or ledger rows."""
+    try:
+        session = c.text(state["session_id"])
+        binding = pointer(ROOT, session)
+        if source:
+            path = state.get("transcript_path")
+            job = {"session": session, "source": path, "turns": [state["turn_id"]] if state.get("turn_id") else []}
+            if path and Path(path).is_file():
+                info = Path(path).lstat()
+                job["file"] = [info.st_dev, info.st_ino, info.st_size]
+            key = [session, "source"]
+        else:
+            scope = c.digest(state["scope"]["sha256"])
+            job = {"session": session, "scope": scope, "task": state["task_id"],
+                   "turns": answer.get("measurement_turns", []), "stopped": answer.get("stopped") is True,
+                   "pointer": c.sha(c.raw_file(binding)) if preparing else None}
+            key = [session, scope]
+        directory = ROOT / "ledger-retry"
+        if existing_only and not directory.is_dir():
+            return
+        ROOT.mkdir(mode=0o700, exist_ok=True)
+        with locked(directory):
+            name = directory / (c.sha(c.canonical(key)) + ".json")
+            previous = c.raw_file(name) if name.exists() else None
+            if existing_only and not previous:
+                return
+            if previous and source:
+                old = c.decode(previous)
+                if old["source"] and path and path != old["source"]:
+                    raise ValueError("source changed during outage")
+                job["source"] = old["source"] or path
+                if "file" in old:
+                    if "file" in job and (old["file"][:2] != job["file"][:2] or old["file"][2] > job["file"][2]):
+                        raise ValueError("source replaced or truncated during outage")
+                    job.setdefault("file", old["file"])
+                job["turns"] = list(dict.fromkeys(old["turns"] + job["turns"]))
+            job["generation"] = os.urandom(16).hex()
+            replace(name, job, c.sha(previous) if previous else None)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except RETRY_ERRORS:
+        # Keep the foreground failure visible even if the retry directory is unavailable.
+        print('{"ledger_retry":"not_saved"}', file=sys.stderr)
+        notify_ledger("review")
+
+
+def replay_source(store, job):
+    session = job["session"]
+    path = job["source"]
+    if not path:
+        with store.connection() as db:
+            row = db.execute("SELECT path FROM sources WHERE session=?", (session,)).fetchone()
+        if not row:
+            raise ValueError("original source unavailable")
+        path = row[0]
+    info = Path(path).lstat()
+    if ("file" in job and (job["file"][:2] != [info.st_dev, info.st_ino]
+                           or info.st_size < job["file"][2])):
+        raise ValueError("original source changed")
+    # sync validates the allowed root, session header, source identity and append cursor.
+    # A partial event or a batch boundary remains queued until the next activation.
+    result = store.sync(session, path)
+    if (result["pending_bytes"] or result["through_byte"] < info.st_size
+            or set(result["issues"]) - {"started_at_installation_cutoff"}):
+        raise ValueError("incomplete transcript replay")
+    store.reconcile_attribution()
+    with store.connection() as db:
+        for turn in job["turns"]:
+            row = db.execute("""SELECT data FROM turns WHERE session=? AND id=? AND
+                (json_extract(data,'$.started_at') IS NOT NULL OR EXISTS
+                 (SELECT 1 FROM receipts WHERE session=? AND turn_id=?))""", (session, turn, session, turn)).fetchone()
+            if not row or json.loads(row[0]).get("issues"):
+                raise ValueError("unverified turn")
+
+
+def retry_cleanup(observer, job):
+    _, store = observer
+    session = job["session"]
+    binding = pointer(ROOT, session)
+    observed = {}
+    with locked(ROOT):
+        if os.path.lexists(binding):
+            state, before = load_state(binding)
+            if (before != job["pointer"] or state["task_id"] != job["task"]
+                    or state["scope"]["sha256"] != job["scope"] or state["session_id"] != session):
+                raise ValueError("different completion binding")
+            target, _ = store._cleanup_work(job["task"], {
+                "task_id": job["task"], "session_id": session, "scope_sha256": job["scope"],
+                "binding_path": str(binding), "measurement_turns": job["turns"]})
+            with store.connection() as db:
+                if not db.execute("SELECT 1 FROM work WHERE id=?", (target,)).fetchone():
+                    raise ValueError("unknown work")
+                for turn in job["turns"]:
+                    row = db.execute("SELECT work_id FROM turns WHERE session=? AND id=?", (session, turn)).fetchone()
+                    if row and row[0] not in (None, target):
+                        raise ValueError("conflicting assignment")
+            with c.stored_controls(state, binding):
+                if "cleanup" in state:
+                    if (state["cleanup"]["answer"].get("stopped") is True) != job["stopped"]:
+                        raise ValueError("changed disposition")
+                    result = finish_cleanup(binding, state, before, job["turns"], observer=observer)
+                else:
+                    scope = c.read_control(state["scope"])
+                    answer = c.check_scope(state["scope"], state["result_path"], task_id=job["task"],
+                                           request_digest=scope["request_digest"], workspace=scope["environment"]["workspace"],
+                                           review_ref=state["review"], stopped=job["stopped"], state_path=str(binding))
+                    if not answer["stopped" if job["stopped"] else "complete"]:
+                        raise ValueError("cleanup no longer verified")
+                    result = close_checked(binding, state, before, scope, answer, job["turns"], observer=observer)
+                observed = result.get("work_measurement", {})
+        # The foreground or a previous worker may already have released the binding.
+        # Reconcile only the matching outbox, never a different task in the same session.
+        with store.connection() as db:
+            pending = db.execute("""SELECT id,data FROM outbox WHERE json_extract(data,'$.scope_sha256')=?
+                                    AND json_extract(data,'$.session_id')=?""", (job["scope"], session)).fetchall()
+        for task, raw in pending:
+            proof = json.loads(raw)
+            records = proof.get("record_root")
+            if (proof.get("task_id") != job["task"] or proof.get("binding_path") != str(binding)
+                    or os.path.lexists(binding) or (records and os.path.lexists(records))):
+                raise ValueError("unconfirmed release")
+            observed = store.finish_cleanup(task, {**proof, "binding_released": True,
+                                                   "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
+        with store.connection() as db:
+            if db.execute("SELECT 1 FROM outbox WHERE json_extract(data,'$.scope_sha256')=?", (job["scope"],)).fetchone():
+                raise ValueError("unsettled handoff")
+            confirmed = db.execute("""SELECT 1 FROM work WHERE
+                (id=? AND json_extract(outcome,'$.cleanup.scope_sha256')=?
+                  AND json_extract(outcome,'$.cleanup.binding_released')=1)
+                OR EXISTS (SELECT 1 FROM json_each(work.outcome,'$.scope_cleanup_history') AS entry
+                     WHERE json_extract(entry.value,'$.scope_sha256')=? AND json_extract(entry.value,'$.session_id')=?
+                     AND json_extract(entry.value,'$.completion_task_id')=?)""",
+                (job["task"], job["scope"], job["scope"], session, job["task"])).fetchone()
+            # A stopped work row doesn't contain the scope digest. Require the exact
+            # post-release ticket (issued only after a durable handoff) and its consumption.
+            if not confirmed and job["stopped"] and job["pointer"] is None:
+                confirmed = db.execute("""SELECT 1 FROM work WHERE id=? AND state='stopped' AND cleanup_at IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM outbox WHERE id=work.id)""", (job["task"],)).fetchone()
+            if not confirmed and not (job["stopped"] and observed.get("recorded") and observed.get("state") == "stopped"):
+                raise ValueError("missing exact ledger proof")
+
+
+def recover_ledger():
+    """One bounded pass. The timer and foreground hooks can overlap without losing a new request."""
+    directory = ROOT / "ledger-retry"
+    if not directory.is_dir():
+        return
+    with locked(directory):
+        jobs = sorted(directory.glob("*.json"))
+    if not jobs:
+        return
+    try:
+        module, store = measurement_store()
+        previous = sys.path[:]
+        try:
+            sys.path.insert(0, str(Path(module.__file__).parent))
+            module.verify_execution_installation(store)
+        finally:
+            sys.path[:] = previous
+        with store.connection(write=True):
+            pass
+    except RETRY_ERRORS:
+        notify_ledger("record")
+        return
+    completed, blocked, batches = [], set(), {}
+    for name in jobs:
+        try:
+            raw = c.raw_file(name)
+            job = c.decode(raw)
+            batches.setdefault(c.text(job["session"]), []).append((name, raw, job))
+        except RETRY_ERRORS:
+            blocked.add(None)
+    for session, batch in batches.items():
+        try:
+            for _, _, job in batch:
+                if "source" in job:
+                    replay_source(store, job)
+            for _, _, job in batch:
+                if "scope" in job:
+                    retry_cleanup((module, store), job)
+            if store.pending(session)["unbound"]:
+                raise ValueError("attribution unresolved")
+            completed.extend(batch)
+        except RETRY_ERRORS:
+            blocked.add(session)
+    if blocked:
+        notify_ledger("review")
+    with locked(directory):
+        pending = set(directory.glob("*.json"))
+        current = [name for name, raw, _ in completed if name in pending and c.raw_file(name) == raw]
+        if len(current) != len(completed) or pending != set(jobs):
+            return  # A newer trigger arrived while processing this snapshot.
+        if current and notify_ledger("recovered"):
+            for name in current:
+                name.unlink()
 
 
 def load_state(filename):
@@ -384,7 +599,7 @@ def remove_records(record, manifest):
         raise c.CompletionError("record root remains")
 
 
-def finish_cleanup(filename, state, before, measurement_turns=None):
+def finish_cleanup(filename, state, before, measurement_turns=None, *, observer=None):
     cleanup = state["cleanup"]
     c.fields(cleanup, ("record_root", "manifest", "request_digest", "answer"))
     answer = cleanup["answer"]
@@ -402,31 +617,31 @@ def finish_cleanup(filename, state, before, measurement_turns=None):
     # Recheck mandatory owner conditions at the common deletion boundary, even
     # when a previous attempt already published its cleanup handoff.
     measurement_cleanup(state, answer, binding_path=filename, preparing=True,
-                        scope={"record_root": cleanup["record_root"]})
+                        scope={"record_root": cleanup["record_root"]}, observer=observer)
     remove_records(cleanup["record_root"], cleanup["manifest"])
     if c.sha(c.raw_file(str(filename))) != before:
         raise c.CompletionError("pointer changed")
     filename.unlink()
     result = {**answer, "binding_released": True, "records_removed": cleanup["record_root"]["path"]}
-    observed = measurement_cleanup(state, result, binding_path=filename)
+    observed = measurement_cleanup(state, result, binding_path=filename, observer=observer)
     if observed: result["work_measurement"] = observed
     return result
 
 
-def close_checked(filename, state, before, scope, answer, measurement_turns=None):
+def close_checked(filename, state, before, scope, answer, measurement_turns=None, *, observer=None):
     with c.stored_controls(state, filename):
-        return _close_checked(filename, state, before, scope, answer, measurement_turns)
+        return _close_checked(filename, state, before, scope, answer, measurement_turns, observer=observer)
 
 
-def _close_checked(filename, state, before, scope, answer, measurement_turns=None):
+def _close_checked(filename, state, before, scope, answer, measurement_turns=None, *, observer=None):
     if measurement_turns:answer={**answer,'measurement_turns':list(dict.fromkeys(c.text(t) for t in measurement_turns))}
     if c.sha(c.raw_file(str(filename))) != before:
         raise c.CompletionError("pointer changed")
     if "record_root" not in scope:
-        measurement_cleanup(state, answer, binding_path=filename, preparing=True, scope=scope)
+        measurement_cleanup(state, answer, binding_path=filename, preparing=True, scope=scope, observer=observer)
         filename.unlink()
         result = {**answer, "binding_released": True}
-        observed = measurement_cleanup(state, result, binding_path=filename)
+        observed = measurement_cleanup(state, result, binding_path=filename, observer=observer)
         if observed: result["work_measurement"] = observed
         return result
     scope = c.filesystem_scope(state["scope"], scope, state)
@@ -444,11 +659,11 @@ def _close_checked(filename, state, before, scope, answer, measurement_turns=Non
         raise c.CompletionError("final review changed after inspection")
     if c.checked_record_inventory(scope, state, state["final_review"]["path"]) != reviewed["record_inventory_sha256"]:
         raise c.CompletionError("task records changed after final review")
-    measurement_cleanup(state, answer, binding_path=filename, preparing=True, scope=scope)
+    measurement_cleanup(state, answer, binding_path=filename, preparing=True, scope=scope, observer=observer)
     state["cleanup"] = {"record_root": record, "manifest": manifest,
                         "request_digest": scope["request_digest"], "answer": answer}
     before = replace(filename, state, before)["sha256"]
-    return finish_cleanup(filename, state, before)
+    return finish_cleanup(filename, state, before, observer=observer)
 
 
 def desktop_workspace(cwd, desktop):
@@ -949,6 +1164,7 @@ def main(argv=None):
     parser.add_argument("--bindings", default=str(ROOT), help="private per-session pointer directory; host installation uses the default")
     subs = parser.add_subparsers(dest="command", required=True)
     subs.add_parser("hook")
+    subs.add_parser("recover-ledger")
     config = subs.add_parser("configure")
     config.add_argument("--existing", required=True); config.add_argument("--output", required=True)
     for name in ("arm", "bind", "extend", "reserve", "attach", "resolve-reservation", "repair-process-record", "finalize", "complete", "outcome", "inspect", "unbind", "release", "recover-owner", "preserve-source", "recover-filesystem", "recover-github-observer", "recover-observer-runtime", "adopt"):
@@ -995,6 +1211,11 @@ def main(argv=None):
             item.add_argument("--basis", required=True); item.add_argument("--basis-sha256", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "recover-ledger":
+            if Path(args.bindings) != ROOT:
+                raise c.CompletionError("recovery requires the installed bindings")
+            recover_ledger()
+            return 0
         if args.command == "hook":
             answer = hook(c.decode(sys.stdin.buffer.read()), Path(args.bindings))
         elif args.command == "configure":
