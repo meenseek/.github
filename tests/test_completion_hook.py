@@ -115,6 +115,60 @@ class HookTests(unittest.TestCase):
         self.assertFalse(store.report()["pending_cleanup"])
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_replaced_cleanup_keeps_prior_turns_as_checks_only(self):
+        _, store = self.queue_cleanup()
+        state = json.loads(self.state.read_bytes())
+        session = self.payload["session_id"]
+        with store.connection(write=True) as db:
+            store._turn(db, session, "earlier", updates={"status": "completed"})
+        for turn in ("earlier", "original", "original"):
+            h.defer_ledger(state, {"measurement_turns":[turn]}, preparing=True)
+        h.recover_ledger()
+        job = json.loads(self.retries()[0].read_bytes())
+        self.assertEqual(job["turns"], ["original"])
+        self.assertEqual(job["verify_turns"], ["earlier"])
+        self.assertEqual([row["turn"] for row in store.pending(session)["unbound"]], ["earlier"])
+        self.assertTrue(self.state.exists() and self.records.exists())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "earlier", work=state["task_id"], binding="explicit")
+        h.recover_ledger()
+        self.assertFalse(self.retries() or self.state.exists())
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_component_preflight_does_not_move_handoff_when_previous_turn_is_unconfirmed(self):
+        _, store = self.queue_cleanup(component=True)
+        state = json.loads(self.state.read_bytes())
+        task, session = state["task_id"], state["session_id"]
+        with store.connection(write=True) as db:
+            store._turn(db, session, "earlier", updates={"status": "completed"})
+        store.remember_cleanup(task, dict(task_id=task, session_id=session, binding_path=str(self.state),
+            scope_sha256=state["scope"]["sha256"], measurement_turns=["earlier"], complete=True))
+        for turn in ("earlier", "original"):
+            h.defer_ledger(state, {"measurement_turns":[turn]}, preparing=True)
+        def snapshot():
+            with store.connection() as db:
+                return dict(db.execute("SELECT id,data FROM outbox"))
+        before = snapshot()
+        self.assertEqual(set(before), {task})
+        h.recover_ledger()
+        self.assertEqual(snapshot(), before)
+        self.assertTrue(self.retries() and self.records.exists() and self.state.exists())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_cleanup_without_turn_retains_broad_check_after_replacement(self):
+        _, store = self.queue_cleanup()
+        state = json.loads(self.state.read_bytes())
+        with store.connection(write=True) as db:
+            store._turn(db, self.payload["session_id"], "unrelated", updates={"status": "completed"})
+        for turns in ([], ["original"], ["original"]):
+            h.defer_ledger(state, {"measurement_turns":turns}, preparing=True)
+        h.recover_ledger()
+        self.assertTrue(json.loads(self.retries()[0].read_bytes())["session_check"])
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_failed_desktop_delivery_retries_after_exact_outbox_reconciliation(self):
         _, store = self.queue_cleanup(after=True)
         self.notify.return_value = False
@@ -187,6 +241,30 @@ class HookTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT offset FROM sources").fetchone()[0], path.stat().st_size)
         self.assertFalse(self.retries())
         self.assertEqual(self.notify.call_args_list.count(mock.call("recovered")), 1)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_recovery_only_checks_requested_turn_and_preserves_unrelated_history(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        with store.connection(write=True) as db:
+            store._turn(db, session, "unrelated", updates={"status": "completed"})
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual([r["turn"] for r in store.pending(session)["unbound"]], ["unrelated"])
+        self.notify.assert_called_once_with("recovered")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_retry_without_turn_keeps_session_check_across_merged_triggers(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        with store.connection(write=True) as db:
+            store._turn(db, session, "unknown", updates={"status": "completed"})
+        for turn in (None, "original", "original"):
+            h.defer_ledger(dict(self.payload, turn_id=turn, transcript_path=str(path)), source=True)
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+        self.assertEqual([r["turn"] for r in store.pending(session)["unbound"]], ["unknown"])
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_replaced_source_and_unattributed_turn_never_announce_completion(self):

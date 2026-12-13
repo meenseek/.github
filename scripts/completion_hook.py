@@ -335,8 +335,16 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
             previous = c.raw_file(name) if name.exists() else None
             if existing_only and not previous:
                 return
-            if previous and source:
+            if previous:
                 old = c.decode(previous)
+                # A session-wide retry must not be narrowed by a later turn-specific event.
+                if old.get("session_check") or not old["turns"] or not job["turns"]:
+                    job["session_check"] = True
+                if not source:
+                    # Old cleanup turns are checks, never authorization to reassign them.
+                    prior = set(old.get("verify_turns", [])) | set(old["turns"])
+                    job["verify_turns"] = sorted(prior - set(job["turns"]))
+            if previous and source:
                 if old["source"] and path and path != old["source"]:
                     raise ValueError("source changed during outage")
                 job["source"] = old["source"] or path
@@ -393,21 +401,32 @@ def retry_cleanup(observer, job):
     binding = pointer(ROOT, session)
     observed = {}
     with locked(ROOT):
-        if os.path.lexists(binding):
+        attached = os.path.lexists(binding)
+        if attached:
             state, before = load_state(binding)
             if (before != job["pointer"] or state["task_id"] != job["task"]
                     or state["scope"]["sha256"] != job["scope"] or state["session_id"] != session):
                 raise ValueError("different completion binding")
-            target, _ = store._cleanup_work(job["task"], {
-                "task_id": job["task"], "session_id": session, "scope_sha256": job["scope"],
-                "binding_path": str(binding), "measurement_turns": job["turns"]})
+        if attached or job.get("verify_turns"):
+            proof = {"task_id": job["task"], "session_id": session, "scope_sha256": job["scope"],
+                     "binding_path": str(binding), "measurement_turns": job["turns"]}
+            target, component = store._cleanup_work(job["task"], proof, migrate=False)
             with store.connection() as db:
                 if not db.execute("SELECT 1 FROM work WHERE id=?", (target,)).fetchone():
                     raise ValueError("unknown work")
+                for turn in job.get("verify_turns", []):
+                    row = db.execute("SELECT work_id,data FROM turns WHERE session=? AND id=?", (session, turn)).fetchone()
+                    if not row or row[0] != target:
+                        raise ValueError("unconfirmed earlier cleanup turn")
+                    data = json.loads(row[1])
+                    if component and (data.get("work_binding") != {"kind":"explicit", "task_id":target}
+                                      or not store._completion_matches(data.get("completion_scope"), proof)):
+                        raise ValueError("unconfirmed earlier component scope")
                 for turn in job["turns"]:
                     row = db.execute("SELECT work_id FROM turns WHERE session=? AND id=?", (session, turn)).fetchone()
                     if row and row[0] not in (None, target):
                         raise ValueError("conflicting assignment")
+        if attached:
             with c.stored_controls(state, binding):
                 if "cleanup" in state:
                     if (state["cleanup"]["answer"].get("stopped") is True) != job["stopped"]:
@@ -492,7 +511,11 @@ def recover_ledger():
             for _, _, job in batch:
                 if "scope" in job:
                     retry_cleanup((module, store), job)
-            if store.pending(session)["unbound"]:
+            # Keep unrelated unassigned history visible without indefinitely replaying
+            # an already verified turn. Unknown targets retain the session-wide check.
+            targets = {turn for _, _, job in batch for turn in job["turns"]}
+            broad = any(not job["turns"] or job.get("session_check") for _, _, job in batch)
+            if any(broad or row["turn"] in targets for row in store.pending(session)["unbound"]):
                 raise ValueError("attribution unresolved")
             completed.extend(batch)
         except RETRY_ERRORS:

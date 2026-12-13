@@ -175,10 +175,12 @@ class LedgerTests(unittest.TestCase):
         os.utime(other, (time.time() - 200,)*2)
         v.catch_up(self.store, "u", other)
         with mock.patch.object(self.module, "MAX_SCAN", 10), \
-             mock.patch.object(v, "receipt_gap", side_effect=[True, False, False]):
+             mock.patch.object(v, "receipt_gap", side_effect=[True, False, True, False]) as checked:
             self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
             self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+            self.assertEqual([call.args[1]["session"] for call in checked.call_args_list], ["s","u","s"])
             self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+            self.assertEqual(checked.call_count, 4)
 
     def test_previous_source_identity_must_be_preserved(self):
         v.catch_up(self.store, "s", self.path)
@@ -214,6 +216,68 @@ class LedgerTests(unittest.TestCase):
         pulse.with_suffix(".stop").touch()
         v.inspect_execution(self.store, self.state)
         self.assertFalse(self.state["incidents"])
+
+    def test_scheduled_heartbeat_needs_its_receipt_and_stop_not_a_composer_pulse(self):
+        now = time.time()
+        self.state["since"] = now - 1800
+        stamp = lambda age:v.dt.datetime.fromtimestamp(now - age,v.dt.timezone.utc).isoformat()
+        v.catch_up(self.store,"s",self.path)
+        with self.store.connection(write=True) as db:
+            self.store._turn(db,"s","t",updates={"started_at":stamp(1400),"ended_at":stamp(1200),
+                "status":"completed","native_trigger":"automation_heartbeat_scheduled"})
+        v.inspect_execution(self.store,self.state)
+        self.assertIn("silent",self.state["incidents"])
+        (self.root/(v.hashlib.sha256(b"s").hexdigest()+".stop")).touch()
+        v.inspect_execution(self.store,self.state)
+        self.assertFalse(self.state["incidents"])
+        with self.store.connection(write=True) as db:
+            db.execute("DELETE FROM receipts")
+        v.inspect_execution(self.store,self.state)
+        self.assertIn("silent",self.state["incidents"])
+        self.assertIn("assignment",self.state["incidents"])
+
+    def test_component_handoff_is_rechecked_without_inventing_an_owner(self):
+        proof=dict(task_id="component",complete=True,scope_sha256="b"*64,session_id="s",
+                   binding_path=str(self.root/"s.json"),measurement_turns=["t"])
+        self.store.remember_cleanup("component",proof)
+        with mock.patch.object(self.store,"finish_cleanup",wraps=self.store.finish_cleanup) as check:
+            v.finish_handoffs(self.store)
+            check.assert_called_once()
+        self.assertEqual(len(self.store.report()["pending_cleanup"]),1)
+        self.assertFalse((self.root/"recovered.pending").exists())
+
+    def test_handoff_conflict_does_not_stop_other_handoffs_or_collection(self):
+        for task in ("component","later"):
+            proof = dict(task_id=task, complete=True, scope_sha256="a"*64, session_id="s",
+                         binding_path=str(self.root / "s.json"),measurement_turns=["t"])
+            self.store.remember_cleanup(task, proof)
+        with (mock.patch.object(v,"observer",return_value=(self.module,self.store)),
+              mock.patch.object(self.module,"WorkStore",return_value=self.store),
+              mock.patch.object(v,"verify_hooks",return_value="ok"),
+              mock.patch.object(self.store,"finish_cleanup",side_effect=[
+                  self.module.RepairIncomplete("conflicting owner"),{"recorded":False}]) as attempts,
+              mock.patch.object(v,"inspect_sources",return_value=False) as source):
+            v.inspect_ledger(self.state)
+        self.assertEqual(attempts.call_count,2)
+        source.assert_called_once()
+        self.assertIn("assignment",self.state["incidents"])
+        self.assertNotIn("source",self.state["incidents"])
+        self.assertEqual(len(self.store.report()["pending_cleanup"]),2)
+
+    def test_busy_completion_lock_cannot_clear_an_assignment_incident(self):
+        incident = time.time()
+        self.state["incidents"] = {"assignment": incident}
+        with (mock.patch.object(v,"observer",return_value=(self.module,self.store)),
+              mock.patch.object(self.module,"WorkStore",return_value=self.store),
+              mock.patch.object(v,"verify_hooks",return_value="ok"),
+              mock.patch.object(v.fcntl,"flock",side_effect=BlockingIOError),
+              mock.patch.object(v,"finish_handoffs") as attempts,
+              mock.patch.object(v,"inspect_sources",return_value=False) as source):
+            v.inspect_ledger(self.state)
+        attempts.assert_not_called()
+        source.assert_called_once()
+        self.assertEqual(self.state["incidents"]["assignment"],incident)
+        self.assertFalse((self.root/"assignment-ok.pending").exists())
 
     def test_abandoned_handoff_needs_durable_identity_and_absent_pointer(self):
         self.store.bind("task", "s", "t", dict(objective="synthetic", category="implementation", scope="profile",

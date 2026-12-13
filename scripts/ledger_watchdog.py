@@ -371,10 +371,21 @@ def inspect_sources(module, store, state):
                     mark(path, "append", True)
         except ERRORS:
             mark(path, "append", True)
+    audits = []
     if quiet:
         index = state.get("audit", 0) % len(quiet)
-        row = quiet[index]
+        audits.append(quiet[index])
         state["audit"] = index + 1
+        # Recheck one prior failure as well, without starving the normal rotation.
+        if problems:
+            outstanding = [row for row in quiet
+                           if hashlib.sha256(("audit" + row["path"]).encode()).hexdigest() in problems]
+            if outstanding:
+                retry = state.get("audit_retry", 0) % len(outstanding)
+                state["audit_retry"] = retry + 1
+                if outstanding[retry] is not quiet[index]:
+                    audits.append(outstanding[retry])
+    for row in audits:
         path = Path(row["path"])
         try:
             gap = receipt_gap(store, row, activated, module.MAX_SCAN)
@@ -394,12 +405,12 @@ def inspect_sources(module, store, state):
     return bool(problems)
 
 
-def inspect_execution(store, state):
+def inspect_execution(store, state, *, handoff_failed=False):
     # A pulse from another session cannot hide missing lifecycle hooks.
     cutoff = state["since"]
     missing = unbound = False
     with store.connection() as db:
-        for row in db.execute("""SELECT session,work_id,data FROM turns WHERE parent_session IS NULL
+        for row in db.execute("""SELECT session,id,work_id,data FROM turns WHERE parent_session IS NULL
                 AND observed_at >= ? AND json_extract(data,'$.started_at') IS NOT NULL""",
                 (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)):
             data = json.loads(row["data"])
@@ -407,46 +418,69 @@ def inspect_execution(store, state):
             if started < cutoff or time.time() - started < 180:
                 continue
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
-            missing |= not pulse.is_file() or pulse.stat().st_mtime < started - 45
+            # Native scheduled heartbeats can finish without a UserPromptSubmit.
+            # Require positive observation of this turn plus the normal Stop check.
+            scheduled = (data.get("native_trigger") == "automation_heartbeat_scheduled"
+                         and not data.get("intake_at") and data.get("status") == "completed"
+                         and bool(data.get("ended_at")) and db.execute(
+                             "SELECT 1 FROM receipts WHERE session=? AND turn_id=? LIMIT 1",
+                             (row["session"], row["id"])).fetchone() is not None)
+            if not scheduled:
+                missing |= not pulse.is_file() or pulse.stat().st_mtime < started - 45
             if data.get("ended_at"):
                 ended = dt.datetime.fromisoformat(data["ended_at"]).timestamp()
                 if data.get("status") == "completed" and time.time() - ended > 180:
                     stop = pulse.with_suffix(".stop")
                     missing |= not stop.is_file() or stop.stat().st_mtime < ended - 90
                 if time.time() - ended > 900:
-                    unbound |= not row["work_id"]
+                    unbound |= not row["work_id"] and not scheduled
         dangling = db.execute("""SELECT 1 FROM outbox WHERE json_extract(data,'$.binding_released')=1
             AND json_extract(data,'$.cleanup_observed_at') >= ? LIMIT 1""",
             (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)).fetchone()
     observe(state, "silent", missing)
-    observe(state, "assignment", unbound or bool(dangling))
+    if handoff_failed is not None or unbound or dangling:
+        observe(state, "assignment", bool(handoff_failed or unbound or dangling))
 
 
 def finish_handoffs(store):
     # A process can die between unlinking a reviewed binding and scheduling
     # its callback. Existing outbox proofs are the sole authority for this step.
     with store.connection() as db:
-        rows = list(db.execute("""SELECT o.id,o.data FROM outbox o JOIN work w ON w.id=o.id
-            WHERE coalesce(json_extract(o.data,'$.attribution_pending'),0)=0"""))
+        # A component scope can reference a different work ID. The store checks
+        # every explicit turn and its scope before moving such a handoff.
+        rows = list(db.execute("""SELECT o.id,o.data FROM outbox o WHERE
+            (EXISTS (SELECT 1 FROM work w WHERE w.id=o.id)
+             AND coalesce(json_extract(o.data,'$.attribution_pending'),0)=0)
+            OR json_array_length(o.data,'$.measurement_turns')>0"""))
+    failed = False
     for task, data in rows:
-        proof = json.loads(data)
-        session = proof.get("session_id")
-        if not session or not re.fullmatch(r"[a-zA-Z0-9._-]+", session):
-            continue
-        filename = ROOT / (session + ".json")
-        if proof.get("binding_path") != str(filename) or os.path.lexists(filename):
-            continue
-        if proof.get("record_root") and os.path.lexists(proof["record_root"]):
-            continue
-        if not proof.get("scope_sha256") or not (proof.get("complete") or proof.get("stopped")):
-            continue
-        key = hashlib.sha256(json.dumps([session, proof["scope_sha256"]], separators=(",", ":")).encode()).hexdigest()
-        if (ROOT / "ledger-retry" / (key + ".json")).exists():
-            continue
-        result = store.finish_cleanup(task, {**proof, "binding_released": True,
-                                            "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
-        if result.get("recorded") and result.get("state") != "reopened":
-            queue(WATCH, "recovered")
+        try:
+            finish_one(store, task, json.loads(data))
+        except ERRORS:
+            # Preserve the conflicting outbox entry. Other owners and collection
+            # must progress even when the original work has its own handoff.
+            failed = True
+    return failed
+
+
+def finish_one(store, task, proof):
+    session = proof.get("session_id")
+    if not session or not re.fullmatch(r"[a-zA-Z0-9._-]+", session):
+        return
+    filename = ROOT / (session + ".json")
+    if proof.get("binding_path") != str(filename) or os.path.lexists(filename):
+        return
+    if proof.get("record_root") and os.path.lexists(proof["record_root"]):
+        return
+    if not proof.get("scope_sha256") or not (proof.get("complete") or proof.get("stopped")):
+        return
+    key = hashlib.sha256(json.dumps([session, proof["scope_sha256"]], separators=(",", ":")).encode()).hexdigest()
+    if (ROOT / "ledger-retry" / (key + ".json")).exists():
+        return
+    result = store.finish_cleanup(task, {**proof, "binding_released": True,
+                                        "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
+    if result.get("recorded") and result.get("state") != "reopened":
+        queue(WATCH, "recovered")
 
 
 def inspect_ledger(state):
@@ -470,6 +504,8 @@ def inspect_ledger(state):
         observe(state, "ledger", True)
         return
     observe(state, "ledger", False)
+    # A busy completion lock leaves the handoff check unknown until the next tick.
+    handoff_failed = None
     try:
         with (ROOT / ".lock").open("a") as lock:
             try:
@@ -477,11 +513,14 @@ def inspect_ledger(state):
             except BlockingIOError:
                 pass
             else:
-                finish_handoffs(store)
+                handoff_failed = finish_handoffs(store)
+    except ERRORS:
+        handoff_failed = True
+    try:
         observe(state, "source", inspect_sources(module, store, state))
     except ERRORS:
         observe(state, "source", True)
-    inspect_execution(store, state)
+    inspect_execution(store, state, handoff_failed=handoff_failed)
 
 def check_recovery(state):
     try:
