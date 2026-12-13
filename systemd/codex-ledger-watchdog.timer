@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Codex ledger observation independently of the recovery timer
+
+[Timer]
+OnStartupSec=20s
+OnCalendar=*-*-* *:*:12
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

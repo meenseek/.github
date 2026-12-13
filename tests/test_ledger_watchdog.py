@@ -1,0 +1,231 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+BASE = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("watch", BASE / "scripts/ledger_watchdog.py")
+v = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(v)
+
+
+class WatchdogTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.object(v, "ROOT", self.root))
+        self.enterContext(mock.patch.object(v, "WATCH", self.root))
+        self.enterContext(mock.patch.object(v, "OPS", self.root))
+        self.enterContext(mock.patch.object(v, "HOOKS", self.root / "hooks.json"))
+        self.post = self.enterContext(mock.patch.object(v, "post", return_value=True))
+        self.ctl = self.enterContext(mock.patch.object(v, "ctl", return_value=""))
+
+    def test_repair_requires_both_reviewed_units_and_positive_readback(self):
+        with mock.patch.object(v, "unit_ok", side_effect=[True, False]):
+            self.assertEqual(v.check_timer(), "blocked")
+        self.ctl.assert_not_called()
+        for after in (False, True):
+            with mock.patch.object(v, "unit_ok", return_value=True), \
+                    mock.patch.object(v, "timer_ok", side_effect=[False, after]), \
+                    mock.patch.object(v, "properties", return_value={"UnitFileState": "disabled"}):
+                self.assertEqual(v.check_timer(), "repaired" if after else "blocked")
+            self.assertEqual(self.ctl.call_args_list[-2:], [mock.call("enable", v.TIMER), mock.call("restart", v.TIMER)])
+
+    def test_frozen_active_timer_and_backlog(self):
+        status = {"ActiveState": "active", "UnitFileState": "enabled", "Result": "success",
+                  "LastTriggerUSec": "@" + str(int(time.time() - 300))}
+        with mock.patch.object(v, "properties", return_value=status):
+            self.assertFalse(v.timer_ok())
+            status["LastTriggerUSec"] = "@" + str(int(time.time()))
+            self.assertTrue(v.timer_ok())
+            (self.root / "ledger-retry").mkdir()
+            (self.root / "ledger-retry/held.json").touch()
+            state = {"waiting": time.time() - 901}
+            with mock.patch.object(v, "check_timer", return_value="ok"):
+                v.check_recovery(state)
+            self.assertIn("backlog", state["incidents"])
+
+    def test_observer_exception_does_not_disable_delivery(self):
+        with mock.patch.object(v, "check_recovery"), mock.patch.object(v, "endpoint"), \
+                mock.patch.object(v, "observer", side_effect=ImportError("private")), mock.patch.object(v, "check_watch"):
+            v.run()
+            v.run()
+        self.post.assert_called_once()
+        self.assertNotIn("private", self.post.call_args.args[0])
+        self.assertIn("원장 접근 실패", self.post.call_args.args[0])
+
+    def test_ack_required_persistent_retry_and_no_spam(self):
+        self.post.side_effect = [False, True]
+        v.queue(self.root, "hold")
+        v.queue(self.root, "hold")
+        v.deliver(self.root)
+        self.assertTrue((self.root / "slack.failed").exists())
+        self.assertTrue((self.root / "hold.pending").exists())
+        v.deliver(self.root)
+        self.assertIn("전송 지연", self.post.call_args.args[0])
+        v.queue(self.root, "hold")
+        v.deliver(self.root)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertFalse((self.root / "slack.failed").exists())
+        self.assertFalse(list(self.root.glob("*.pending")))
+
+    def test_slack_outage_recurrence_is_last_and_no_stale_success(self):
+        state = {}
+        v.observe(state, "ledger", True)
+        v.observe(state, "ledger", False)
+        time.sleep(.01)
+        v.observe(state, "ledger", True)
+        v.deliver(self.root)
+        self.assertIn("원장 접근 실패", self.post.call_args.args[0].splitlines()[-1])
+
+    def test_only_approved_origin_and_no_raw_user_text(self):
+        with self.assertRaises(ValueError):
+            v.queue(self.root, "raw input")
+        directory = self.root / ".state"
+        directory.mkdir()
+        config = directory / "slack-alert-webhook.curl"
+        config.write_text('url = "https://example.org/services/a/b/c"')
+        config.chmod(0o600)
+        with self.assertRaises(ValueError):
+            v.endpoint()
+        config.write_text('url = "https://hooks.slack.com/services/a/b/c"')
+        self.assertEqual(v.endpoint(), "/services/a/b/c")
+        config.chmod(0o644)
+        with self.assertRaises(ValueError):
+            v.endpoint()
+
+    def test_no_hook_repair_without_reviewed_hash_and_cas(self):
+        module = mock.Mock()
+        store = mock.MagicMock()
+        store.root = self.root
+        v.HOOKS.write_bytes(b"{}")
+        v.HOOKS.chmod(0o600)
+        marker = self.root / "enabled.json"
+        marker.write_text(json.dumps(dict(installation_subject="approved", hooks_sha256="exact")))
+        module.verify_execution_installation.side_effect = [ValueError(), ValueError(), None]
+        module.installation_subject.return_value = ({"hooks": {}}, {"subject_sha256": "other"})
+        module.sha.return_value = "exact"
+        module.canonical.return_value = '{"hooks":{}}'
+        self.assertEqual(v.verify_hooks(module, store), "blocked")
+        self.assertEqual(v.HOOKS.read_bytes(), b"{}")
+        module.installation_subject.return_value[1]["subject_sha256"] = "approved"
+        self.assertEqual(v.verify_hooks(module, store), "repaired")
+        with self.assertRaises(ValueError):
+            v.write(v.HOOKS, b"overwrite", expected=b"{}")
+        self.assertEqual(v.HOOKS.read_bytes(), b'{"hooks":{}}\n')
+
+
+@unittest.skipUnless((BASE.parent / "operations/llm_work.py").is_file(), "Requires the observer")
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.object(v, "ROOT", self.root))
+        self.enterContext(mock.patch.object(v, "WATCH", self.root))
+        spec = importlib.util.spec_from_file_location("observer_hook", BASE / "scripts/completion_hook.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        self.module, self.store = hook.measurement_store(self.root / "ledger")
+        self.store.source_roots = [self.root]
+        self.state = {"since": time.time() - 900}
+        self.path = self.root / "2030/01/01/rollout-test-s.jsonl"
+        self.path.parent.mkdir(parents=True)
+        usage = dict.fromkeys(self.module.TOKEN_KEYS, 0)
+        usage.update(input_tokens=3, total_tokens=3)
+        rows = [("session_meta", dict(id="s")), ("event_msg", dict(type="task_started", turn_id="t")),
+                ("token_usage_record", dict(session_id="s", response_id="response", turn_id="t",
+                                            usage=usage, turn_token_usage=usage))]
+        body = "".join(json.dumps(dict(type=k, timestamp="2030-01-01T00:00:00Z", payload=p)) + "\n" for k,p in rows)
+        self.path.write_text(body)
+        os.utime(self.path, (time.time() - 200,) * 2)
+
+    def test_unseen_source_then_silent_missing_receipt_at_end_of_file(self):
+        self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+        with self.store.connection(write=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 1)
+            db.execute("DELETE FROM receipts")
+        self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+        self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM receipts").fetchone()[0], 1)
+        self.assertTrue((self.root / "replay.pending").exists())
+        self.assertEqual(len(self.store.pending("s")["unbound"]), 1)
+
+    def test_normal_growth_and_unrelated_bad_header_do_not_block_or_send_replay(self):
+        bad = self.path.with_name("rollout-bad-x.jsonl")
+        bad.write_bytes(b"broken")
+        os.utime(bad, (time.time()-200,)*2)
+        self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+        with self.store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
+        self.assertFalse((self.root / "replay.pending").exists())
+        with self.path.open("a") as f:
+            f.write(json.dumps(dict(type="event_msg", timestamp="2030-01-01T00:02:00Z",
+                                    payload=dict(type="task_complete", turn_id="t"))) + "\n")
+        os.utime(self.path, (time.time()-200,)*2)
+        self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+        self.assertFalse((self.root / "replay.pending").exists())
+
+    def test_unresolved_gap_survives_visit_to_an_unrelated_healthy_source(self):
+        v.catch_up(self.store, "s", self.path)
+        other = self.path.with_name("rollout-test-u.jsonl")
+        other.write_text(self.path.read_text().replace('"s"', '"u"'))
+        os.utime(other, (time.time() - 200,)*2)
+        v.catch_up(self.store, "u", other)
+        with mock.patch.object(self.module, "MAX_SCAN", 10), \
+             mock.patch.object(v, "receipt_gap", side_effect=[True, False, False]):
+            self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+            self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+            self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+
+    def test_previous_source_identity_must_be_preserved(self):
+        v.catch_up(self.store, "s", self.path)
+        self.path.rename(self.path.with_suffix(".old"))
+        self.path.write_bytes(b"substitute")
+        self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+
+    def test_missed_hook_uses_execution_not_idle_time(self):
+        v.inspect_execution(self.store, self.state)
+        self.assertFalse(self.state["incidents"])
+        started = v.dt.datetime.fromtimestamp(time.time() - 360, v.dt.timezone.utc).isoformat()
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates={"started_at": started})
+        v.inspect_execution(self.store, self.state)
+        self.assertIn("silent", self.state["incidents"])
+        (self.root / (v.hashlib.sha256(b"s").hexdigest() + ".pulse")).touch()
+        v.inspect_execution(self.store, self.state)
+        self.assertFalse(self.state["incidents"])
+        self.assertTrue((self.root / "silent-ok.pending").exists())
+
+    def test_only_completed_turns_expect_a_stop_pulse(self):
+        now = time.time()
+        pulse = self.root / (v.hashlib.sha256(b"s").hexdigest() + ".pulse")
+        pulse.touch()
+        for status in ("interrupted", "completed"):
+            with self.store.connection(write=True) as db:
+                self.store._turn(db, "s", "t", updates={
+                    "started_at": v.dt.datetime.fromtimestamp(now - 480, v.dt.timezone.utc).isoformat(),
+                    "ended_at": v.dt.datetime.fromtimestamp(now - 360, v.dt.timezone.utc).isoformat(),
+                    "status": status})
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual("silent" in self.state["incidents"], status == "completed")
+        pulse.with_suffix(".stop").touch()
+        v.inspect_execution(self.store, self.state)
+        self.assertFalse(self.state["incidents"])
+
+    def test_abandoned_handoff_needs_durable_identity_and_absent_pointer(self):
+        self.store.bind("task", "s", "t", dict(objective="synthetic", category="implementation", scope="profile",
+                                                criterion="automatic settlement", owner_ref="fixture"))
+        path = self.root / "s.json"
+        path.write_bytes(b"still retained")
+        proof = dict(task_id="task", complete=True, scope_sha256="a"*64, session_id="s",
+                     binding_path=str(path), measurement_turns=["t"])
+        self.store.remember_cleanup("task", proof)
+        v.finish_handoffs(self.store)
+        self.assertTrue(self.store.report()["pending_cleanup"])
+        path.unlink()
+        v.finish_handoffs(self.store)
+        self.assertFalse(self.store.report()["pending_cleanup"])
+        self.assertTrue((self.root / "recovered.pending").exists())

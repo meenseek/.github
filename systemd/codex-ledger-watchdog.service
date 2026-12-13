@@ -1,0 +1,9 @@
+[Unit]
+Description=Check ledger recovery, reconcile observation gaps and deliver operator alerts
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=CODEX_COMPLETION_GH=%h/.local/bin/gh
+ExecStart=/usr/bin/python3 -I -B %h/.local/bin/codex-ledger-watchdog.py
+TimeoutStartSec=55s

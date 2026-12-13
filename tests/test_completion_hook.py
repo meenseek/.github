@@ -24,6 +24,7 @@ h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 class LedgerNotificationTests(unittest.TestCase):
     def setUp(self):
         self.runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(h, "ROOT", self.runtime))
         self.enterContext(mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime)))
         self.enterContext(mock.patch.object(h.sys, "platform", "linux"))
         self.send = self.enterContext(mock.patch.object(h.subprocess, "run"))
@@ -52,6 +53,17 @@ class LedgerNotificationTests(unittest.TestCase):
         h.notify_ledger("record")
         self.send.assert_not_called()
         self.assertEqual(target.read_bytes(), b"preserve")
+
+    def test_enrolled_alert_is_queued_without_desktop_or_network_call(self):
+        folder = self.runtime / "ledger-watch"
+        folder.mkdir(mode=0o700)
+        self.assertTrue(h.notify_ledger("hold"))
+        self.assertEqual((folder / "hold.pending").read_bytes(), b"")
+        self.assertEqual(self.send.call_args.args[0][0], "/usr/bin/systemctl")
+        self.assertIn("감시기", h.watch_signal("synthetic"))
+        (folder / "health.json").write_text("{}")
+        (folder / "slack.failed").touch()
+        self.assertIn("Slack", h.watch_signal("synthetic"))
 
 
 class HookTests(unittest.TestCase):

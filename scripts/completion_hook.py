@@ -100,10 +100,59 @@ LEDGER_ALERTS = {
 }
 
 
+def wake_watchdog():
+    try:
+        subprocess.run(["/usr/bin/systemctl", "--user", "start", "--no-block", "codex-ledger-watchdog.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
+    except (OSError, TimeoutExpired):
+        pass  # The independent timer also drains durable notices.
+
+
+def watch_signal(session, event="UserPromptSubmit"):
+    """A missed observer cannot synthesize its own successful lifecycle pulse."""
+    folder = ROOT / "ledger-watch"
+    if not folder.is_dir():
+        return None
+    try:
+        if folder.resolve() != folder or folder.stat().st_mode & 0o077:
+            raise ValueError("unsafe control directory")
+        suffix = {"UserPromptSubmit": ".pulse", "Stop": ".stop", "SessionStart": ".start"}[event]
+        marker = folder / (c.sha(session.encode()) + suffix)
+        fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            os.utime(fd)
+        finally:
+            os.close(fd)
+        health = folder / "health.json"
+        if not health.exists() or time.time() - health.stat().st_mtime > 240:
+            wake_watchdog()
+            return "원장 감시기 응답이 지연되어 재시작을 요청했습니다. 감시 상태를 확인하세요."
+        if (folder / "slack.failed").exists():
+            return "Slack 운영알림 전달이 지연되어 보존한 알림을 재시도하고 있습니다."
+    except (OSError, ValueError):
+        return "원장 감시기 상태를 확인할 수 없습니다. 사용자 서비스와 알림 상태를 확인하세요."
+
+
 def notify_ledger(stage):
     """Use static lock-screen text and a per-login cooldown independent of the ledger."""
     if not sys.platform.startswith("linux"):
         return
+    folder = ROOT / "ledger-watch"
+    if folder.is_dir():
+        # The deployed Slack relay owns retries. Hook latency excludes network I/O.
+        try:
+            if folder.resolve() != folder or folder.stat().st_mode & 0o077 or stage not in LEDGER_ALERTS:
+                raise ValueError("invalid alert destination")
+            delivery = Path(__file__).with_name("ledger_watchdog.py")
+            spec = importlib.util.spec_from_file_location("ledger_alert", delivery)
+            relay = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(relay)
+            relay.queue(folder, stage)
+            wake_watchdog()
+            return True
+        except (OSError, ValueError, ImportError):
+            print('{"ledger_alert":"pending"}', file=sys.stderr)
+            return False
     title, body = LEDGER_ALERTS[stage]
     try:
         runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
@@ -744,6 +793,10 @@ def _hook(payload, root=ROOT, measurement_root=None):
     closed = measured.pop("_closed_turn", False)
     event = payload.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit", "Stop"}: return measured
+    if root == ROOT and measurement_root is None:
+        warning = watch_signal(payload["session_id"], event)
+        if warning:
+            measured["systemMessage"] = (measured.get("systemMessage", "") + " " + warning).strip()
     filename = pointer(root, c.text(payload.get("session_id")))
     cwd = c.path(payload.get("cwd"))
     desktop = Path(__file__).resolve().parents[2]
