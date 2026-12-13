@@ -57,6 +57,15 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn("private", self.post.call_args.args[0])
         self.assertIn("원장 접근 실패", self.post.call_args.args[0])
 
+    def test_repeated_notifications_do_not_wake_retry_loop(self):
+        self.assertTrue(v.queue(self.root, "review"))
+        self.assertFalse(v.queue(self.root, "review"))
+        self.assertTrue((self.root / "review.pending").exists())
+        v.deliver(self.root)
+        self.assertFalse(v.queue(self.root, "review"))
+        self.assertFalse((self.root / "review.pending").exists())
+        self.assertTrue(v.queue(self.root, "recovered"))
+
     def test_ack_required_persistent_retry_and_no_spam(self):
         self.post.side_effect = [False, True]
         v.queue(self.root, "hold")
@@ -216,6 +225,42 @@ class LedgerTests(unittest.TestCase):
         pulse.with_suffix(".stop").touch()
         v.inspect_execution(self.store, self.state)
         self.assertFalse(self.state["incidents"])
+
+    def test_scheduled_interrupt_before_and_after_native_abort(self):
+        v.catch_up(self.store, "s", self.path)
+        now = time.time()
+        self.state["since"] = now - 1800
+        def stamp(age):
+            return v.dt.datetime.fromtimestamp(now - age, v.dt.timezone.utc).isoformat()
+        for ended in (None, stamp(1200)):
+            with self.store.connection(write=True) as db:
+                self.store._turn(db, "s", "t", updates={
+                    "started_at": stamp(1400), "ended_at": ended, "status": "interrupted",
+                    "native_trigger": "automation_heartbeat_scheduled"})
+            v.inspect_execution(self.store, self.state)
+            self.assertFalse(self.state["incidents"])
+        with self.store.connection(write=True) as db:
+            db.execute("DELETE FROM receipts")
+        v.inspect_execution(self.store, self.state)
+        self.assertEqual(set(self.state["incidents"]), {"silent", "assignment"})
+
+    def test_running_schedule_requires_its_own_receipt_and_no_user_intake(self):
+        v.catch_up(self.store, "s", self.path)
+        started = v.dt.datetime.fromtimestamp(time.time() - 360, v.dt.timezone.utc).isoformat()
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates={"started_at": started, "status": "running",
+                                                    "native_trigger": "automation_heartbeat_scheduled"})
+        v.inspect_execution(self.store, self.state)
+        self.assertNotIn("silent", self.state["incidents"])
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates={"intake_at": started})
+        v.inspect_execution(self.store, self.state)
+        self.assertIn("silent", self.state["incidents"])
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates={"intake_at": None})
+            db.execute("UPDATE receipts SET turn_id='other'")
+        v.inspect_execution(self.store, self.state)
+        self.assertIn("silent", self.state["incidents"])
 
     def test_scheduled_heartbeat_needs_its_receipt_and_stop_not_a_composer_pulse(self):
         now = time.time()

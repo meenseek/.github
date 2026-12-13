@@ -76,24 +76,26 @@ def write(path, data, expected=None):
 
 
 def queue(folder, code):
+    """Only a newly queued notification needs an immediate watchdog wake-up."""
     if code not in NOTICES:
         raise ValueError("unsupported notice")
     last = folder / (code + ".sent")
     if code in {"record", "hold", "review", "pending", "replay"} and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300:
-        return
+        return False
     try:
         fd = os.open(folder / (code + ".pending"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
         # A later failure may follow a queued recovery while Slack is offline.
         # Keep the newest transition and don't let a concurrent delivery erase it.
         write(folder / (code + ".pending"), b"")
-        return
+        return False
     os.close(fd)
     fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+    return True
 
 
 def endpoint():
@@ -418,11 +420,14 @@ def inspect_execution(store, state, *, handoff_failed=False):
             if started < cutoff or time.time() - started < 180:
                 continue
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
-            # Native scheduled heartbeats can finish without a UserPromptSubmit.
-            # Require positive observation of this turn plus the normal Stop check.
+            # Native scheduled work can run for minutes without a UserPromptSubmit.
+            # Require a receipt for this exact turn. Completed runs still need Stop.
             scheduled = (data.get("native_trigger") == "automation_heartbeat_scheduled"
-                         and not data.get("intake_at") and data.get("status") == "completed"
-                         and bool(data.get("ended_at")) and db.execute(
+                         and not data.get("intake_at")
+                         and (data.get("status") == "interrupted"
+                              or (data.get("status") == "running" and not data.get("ended_at"))
+                              or (data.get("status") == "completed" and data.get("ended_at")))
+                         and db.execute(
                              "SELECT 1 FROM receipts WHERE session=? AND turn_id=? LIMIT 1",
                              (row["session"], row["id"])).fetchone() is not None)
             if not scheduled:

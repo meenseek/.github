@@ -54,6 +54,18 @@ class LedgerNotificationTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertEqual(target.read_bytes(), b"preserve")
 
+    def test_only_new_alerts_wake_the_watchdog(self):
+        folder = self.runtime / "ledger-watch"
+        folder.mkdir(mode=0o700)
+        with mock.patch.object(h, "wake_watchdog") as wake:
+            self.assertTrue(h.notify_ledger("review"))
+            self.assertTrue(h.notify_ledger("review"))
+            (folder / "review.pending").rename(folder / "review.sent")
+            self.assertTrue(h.notify_ledger("review"))
+            wake.assert_called_once_with()
+            self.assertTrue(h.notify_ledger("recovered"))
+            self.assertEqual(wake.call_count, 2)
+
     def test_enrolled_alert_is_queued_without_desktop_or_network_call(self):
         folder = self.runtime / "ledger-watch"
         folder.mkdir(mode=0o700)
@@ -329,6 +341,82 @@ class HookTests(unittest.TestCase):
         h.recover_ledger()
         self.assertFalse(self.retries())
         self.assertEqual(self.notify.call_args_list[-1], mock.call("recovered"))
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_scheduled_retry_accepts_only_proven_source_without_a_user_binding(self):
+        path, store = self.failed_source(turn="scheduled")
+        session = self.payload["session_id"]
+        store.sync(session, path)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "scheduled", updates={
+                "native_trigger": "automation_heartbeat_scheduled", "intake_at": "manual"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            store._turn(db, session, "scheduled", updates={"intake_at": None})
+            db.execute("UPDATE receipts SET turn_id='other'")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            db.execute("UPDATE receipts SET turn_id='scheduled'")
+        with mock.patch.object(h, "retry_cleanup"):
+            h.defer_ledger(dict(session_id=session, scope={"sha256":"a" * 64}, task_id="other"),
+                           {"measurement_turns": ["scheduled"]})
+            h.recover_ledger()
+            self.assertEqual(len(self.retries()), 2)
+            self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
+            for ticket in self.retries():
+                if "scope" in json.loads(ticket.read_bytes()):
+                    ticket.unlink()
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual(store.pending(session)["unbound"][0]["turn"], "scheduled")
+        self.notify.assert_called_with("recovered")
+
+    def test_failed_submit_keeps_only_binding_coordinates(self):
+        payload = dict(self.payload, hook_event_name="UserPromptSubmit", turn_id="restore-turn",
+                       prompt="secret-1", transcript_path="/secret-2")
+        with mock.patch.object(h, "measurement_store", side_effect=OSError("secret-3")), \
+                mock.patch.object(h, "defer_ledger"), redirect_stdout(io.StringIO()):
+            result = h.hook(payload, self.root, self.f.root / "observations")
+            context = result["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("restore-turn", context)
+            self.assertIn("bind", context)
+            self.assertNotIn("secret", str(result))
+            for invalid in [None, "turn with instructions"]:
+                result = h.measurement_event(dict(payload, turn_id=invalid))
+                self.assertNotIn("hookSpecificOutput", result)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_stop_resumes_only_unbound_root_intake_once(self):
+        _, store = self.recovery_fixture()
+        payload = dict(self.payload, turn_id="current", hook_event_name="Stop")
+        session = payload["session_id"]
+        def stop(**changes):
+            return h.hook(dict(payload, **changes), self.root, self.f.root / "observations")
+        def update(**fields):
+            with store.connection(write=True) as db:
+                store._turn(db, session, "current", updates=fields)
+        update(started_at="2030-01-01T00:00:00Z")
+        self.assertNotIn("decision", stop())
+        update(intake_at="2030-01-01T00:00:00Z")
+        self.assertEqual(stop()["decision"], "block")
+        self.assertIn("current", stop()["reason"])
+        self.assertNotIn("decision", stop(stop_hook_active=True))
+        self.assertNotIn("decision", stop(turn_id="another"))
+        with mock.patch.object(h, "desktop_workspace", return_value=False):
+            self.assertNotIn("decision", stop())
+        update(native_trigger="automation_heartbeat_scheduled")
+        self.assertNotIn("decision", stop())
+        update(native_trigger=None, issues=["parent_work_conflict"])
+        self.assertNotIn("decision", stop())
+        update(issues=[])
+        with store.connection(write=True) as db:
+            store._turn(db, session, "child", parent="parent", updates={
+                "intake_at": "2030-01-01T00:00:00Z", "started_at": "2030-01-01T00:00:00Z"})
+        self.assertNotIn("decision", stop(turn_id="child"))
+        self.arm_bind(finalize=False)
+        self.assertIn("work observations", stop()["reason"])
 
     def test_measurement_store_uses_selected_owner_without_archive(self):
         owner = self.f.root / "operations"

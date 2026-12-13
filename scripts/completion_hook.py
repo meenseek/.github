@@ -147,8 +147,8 @@ def notify_ledger(stage):
             spec = importlib.util.spec_from_file_location("ledger_alert", delivery)
             relay = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(relay)
-            relay.queue(folder, stage)
-            wake_watchdog()
+            if relay.queue(folder, stage):
+                wake_watchdog()
             return True
         except (OSError, ValueError, ImportError):
             print('{"ledger_alert":"pending"}', file=sys.stderr)
@@ -206,6 +206,30 @@ def closed_turn(store, payload):
             and (cleanup.get("binding_released") is True or json.loads(row["metadata"]).get("read_only") is True))
 
 
+def binding_reminder(payload):
+    # Never forward prompt, transcript location or exception details into agent instructions.
+    coords = {key: payload.get(key + "_id") for key in ("session", "turn")}
+    if not all(isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}", v)
+               for v in coords.values()):
+        return None
+    return ("현재 실행 " + json.dumps(coords, sort_keys=True) +
+            "의 업무 연결을 확인하세요. operations/llm_work.py pending --session " + coords["session"] +
+            " 결과에서 이 턴만 대조하세요. 원래 요청과 성공 기준이 확인되면 실제 읽은 manifest로 bind하세요. "
+            "다른 업무에 추정 연결하지 마세요. 원장 접근이 불가능하면 보류 사유를 알리세요.")
+
+
+def unbound_intake(store, payload):
+    with store.connection() as db:
+        row = db.execute("""SELECT * FROM turns WHERE session=? AND id=? AND work_id IS NULL""",
+                         (payload["session_id"], payload["turn_id"])).fetchone()
+    if not row or row["parent_session"] is not None:
+        return False
+    data = json.loads(row["data"])
+    return bool(data.get("intake_at") and data.get("started_at")
+                and not data.get("native_trigger") and not data.get("work_binding")
+                and not data.get("completion_scope") and not data.get("issues"))
+
+
 def measurement_event(payload, explicit_root=None):
     try:
         bound = measurement_store(explicit_root)
@@ -216,6 +240,8 @@ def measurement_event(payload, explicit_root=None):
             if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
                 # Private observation, consumed here before constructing host output.
                 measured["_closed_turn"] = closed_turn(store, payload)
+                if not measured["_closed_turn"] and unbound_intake(store, payload):
+                    measured["_binding_reminder"] = binding_reminder(payload)
             return measured
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
@@ -231,7 +257,11 @@ def measurement_event(payload, explicit_root=None):
                         (getattr(exc, "sqlite_errorcode", 0) & 0xff) == sqlite3.SQLITE_READONLY)
             reason = ("작업 원장이 읽기 전용입니다. 디스크 연결 상태를 확인하세요."
                       if readonly else "작업 원장 처리에 실패했습니다. 원장 연결과 미반영 기록을 확인하세요.")
-            return {"systemMessage": reason + " 이번 요청의 사용량과 도구 실행 기록이 누락될 수 있습니다."}
+            answer = {"systemMessage": reason + " 이번 요청의 사용량과 도구 실행 기록이 누락될 수 있습니다."}
+            reminder = binding_reminder(payload)
+            if event == "UserPromptSubmit" and reminder:
+                answer["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": reminder}
+            return answer
     return {}
 
 
@@ -386,13 +416,23 @@ def replay_source(store, job):
             or set(result["issues"]) - {"started_at_installation_cutoff"}):
         raise ValueError("incomplete transcript replay")
     store.reconcile_attribution()
+    scheduled = set()
     with store.connection() as db:
         for turn in job["turns"]:
-            row = db.execute("""SELECT data FROM turns WHERE session=? AND id=? AND
-                (json_extract(data,'$.started_at') IS NOT NULL OR EXISTS
-                 (SELECT 1 FROM receipts WHERE session=? AND turn_id=?))""", (session, turn, session, turn)).fetchone()
-            if not row or json.loads(row[0]).get("issues"):
+            row = db.execute("""SELECT data, parent_session, EXISTS(
+                    SELECT 1 FROM receipts WHERE session=? AND turn_id=?)
+                FROM turns WHERE session=? AND id=?""", (session, turn, session, turn)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            if not row or data.get("issues") or not (data.get("started_at") or row[2]):
                 raise ValueError("unverified turn")
+            # A completed scheduler run may have no user work item. This is
+            # evidence for this source retry only, never for a cleanup handoff.
+            if (row[1] is None and row[2] and data.get("native_trigger") == "automation_heartbeat_scheduled"
+                    and data.get("started_at") and data.get("ended_at")
+                    and data.get("status") in {"completed", "interrupted"} and not data.get("intake_at")
+                    and not data.get("work_binding") and not data.get("completion_scope")):
+                scheduled.add(turn)
+    return scheduled
 
 
 def retry_cleanup(observer, job):
@@ -505,15 +545,17 @@ def recover_ledger():
             blocked.add(None)
     for session, batch in batches.items():
         try:
+            scheduled = set()
             for _, _, job in batch:
                 if "source" in job:
-                    replay_source(store, job)
+                    scheduled.update(replay_source(store, job))
             for _, _, job in batch:
                 if "scope" in job:
                     retry_cleanup((module, store), job)
             # Keep unrelated unassigned history visible without indefinitely replaying
             # an already verified turn. Unknown targets retain the session-wide check.
-            targets = {turn for _, _, job in batch for turn in job["turns"]}
+            targets = {turn for _, _, job in batch for turn in job["turns"]
+                       if "scope" in job or turn not in scheduled}
             broad = any(not job["turns"] or job.get("session_check") for _, _, job in batch)
             if any(broad or row["turn"] in targets for row in store.pending(session)["unbound"]):
                 raise ValueError("attribution unresolved")
@@ -814,6 +856,7 @@ def waiting_ready_to_close(state, filename, cwd):
 def _hook(payload, root=ROOT, measurement_root=None):
     measured = measurement_event(payload, measurement_root) if measurement_root is not None or root == ROOT else {}
     closed = measured.pop("_closed_turn", False)
+    reminder = measured.pop("_binding_reminder", None)
     event = payload.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit", "Stop"}: return measured
     if root == ROOT and measurement_root is None:
@@ -839,8 +882,14 @@ def _hook(payload, root=ROOT, measurement_root=None):
             except (c.CompletionError, OSError, ValueError, TypeError, KeyError) as exc:
                 context += "\n기존 목표 연결 미확인: " + str(exc)[:1000] + ". 이 오류로 다른 독립 작업의 승인 상태를 추정하지 마세요."
         return {**measured, "hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
-    if closed and not filename.exists():
-        return measured
+    if not filename.exists():
+        if closed:
+            return measured
+        if reminder:
+            if not payload.get("stop_hook_active"):
+                return {**measured, "decision": "block", "reason": reminder}
+            message = "현재 실행의 업무 연결이 확인되지 않았습니다. 자동 반복은 멈춥니다."
+            return {**measured, "systemMessage": (measured.get("systemMessage", "") + " " + message).strip()}
     result = stop_result(payload, filename, cwd, measurement_root)
     if measured.get("systemMessage"):
         result["systemMessage"] = (measured["systemMessage"] + " " + result.get("systemMessage", "")).strip()
