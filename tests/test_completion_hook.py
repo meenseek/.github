@@ -107,6 +107,21 @@ class HookTests(unittest.TestCase):
         with mock.patch.object(h,'__file__',str(self.f.root/'.github/scripts/completion_hook.py')):
             self.assertIsNone(h.measurement_store())
             self.assertEqual(h.measurement_event(self.payload,self.f.root/'observations'),{})
+            with mock.patch.object(h, 'ROOT', self.root):
+                self.assertIsNone(h.measurement_cleanup({}, {}, binding_path=self.state, preparing=True))
+
+    def test_unavailable_ledger_keeps_pointer_even_without_record_root_or_work_turn(self):
+        self.arm_bind(finalize=False)
+        args = ['--bindings', str(self.root), 'complete', '--session', self.f.seed['session_id'],
+                '--expected-sha256', h.c.sha(self.state.read_bytes()), *self.goal_args(), *self.completion_args()]
+        with mock.patch.object(h, 'ROOT', self.root), \
+             mock.patch.object(h, 'measurement_store', side_effect=OSError(errno.EROFS, 'private path')), \
+             redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(h.main(args), 2)
+        self.assertTrue(self.state.exists())
+        error = json.loads(output.getvalue())['error']
+        self.assertIn('--work-turn', error)
+        self.assertNotIn('private path', error)
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_measurement_without_record_root_recovers_after_post_cleanup_callback_fails(self):
@@ -639,15 +654,19 @@ class HookTests(unittest.TestCase):
         before = h.c.record_inventory(h.c.record_directory(str(self.records)))
         with mock.patch.object(h, 'ROOT', self.root), \
              mock.patch.object(h, 'measurement_store', return_value=(module, store)):
-            with mock.patch.object(store, 'remember_cleanup', side_effect=module.RepairIncomplete(
-                    'Original repair remains unverified')), redirect_stdout(io.StringIO()):
-                self.assertEqual(h.main(arguments()), 2)
-            self.assertNotIn('cleanup', json.loads(self.state.read_bytes()))
-            self.assertEqual(h.c.record_inventory(h.c.record_directory(str(self.records))), before)
+            for error in (module.RepairIncomplete('Original repair remains unverified'),
+                          h.sqlite3.OperationalError('synthetic write error')):
+                with self.subTest(error=error), mock.patch.object(store, 'remember_cleanup', side_effect=error), \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(h.main(arguments()), 2)
+                    self.assertNotIn('cleanup', json.loads(self.state.read_bytes()))
+                    self.assertEqual(h.c.record_inventory(h.c.record_directory(str(self.records))), before)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(h.main(arguments()), 0)
         self.assertFalse(self.state.exists()); self.assertFalse(self.records.exists())
         self.assertEqual(store.report()['tasks'][0]['state'], 'completed')
+        self.assertEqual(store.report()['tasks'][0]['turn_count'], 2)
+        self.assertEqual(store.report()['pending_cleanup'], [])
 
     @unittest.skipUnless(HAS_COLLECTOR, 'Requires operations owner repair guard')
     def test_interrupted_cleanup_rechecks_owner_before_deletion_and_binds_retry_turn(self):

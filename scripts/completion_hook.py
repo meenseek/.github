@@ -110,7 +110,7 @@ def measurement_event(payload, explicit_root=None):
 
 
 def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=None):
-    """A missing observer cannot change a successful cleanup into task failure."""
+    """Keep the retry inputs until the installed observer has a durable handoff."""
     bound = None
     try:
         if Path(binding_path).parent != ROOT:
@@ -126,8 +126,14 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
             else:
                 return store.finish_cleanup(state["task_id"], answer)
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
-        if preparing and bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
-            raise c.CompletionError(str(exc)) from exc
+        if preparing:
+            if bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
+                raise c.CompletionError(str(exc)) from exc
+            raise c.CompletionError(
+                f"작업 원장에 정리 정보를 저장하지 못해 삭제를 보류했습니다 ({type(exc).__name__}). "
+                "원장 쓰기와 업무 연결을 확인한 뒤 현재 pointer SHA와 원래 업무의 "
+                "--work-turn을 지정해 같은 정리 명령을 다시 실행하세요.") from exc
+        # Deletion already succeeded. The owner can replay the prepared handoff.
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
 
 
