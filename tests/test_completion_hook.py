@@ -1737,6 +1737,48 @@ class HookTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertFalse((runtime / "__pycache__").exists())
 
+    def test_released_and_read_only_are_quiet_only_for_the_exact_closed_turn(self):
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE work(id,metadata,outcome,state,cleanup_at);
+            CREATE TABLE turns(session,id,work_id,data);
+            CREATE TABLE outbox(id,data);
+        """)
+        store = mock.Mock()
+        store.connection.return_value = db
+        module = mock.Mock()
+        module.consume_hook.side_effect = lambda *_: {}
+        payload = {**self.payload, "turn_id":"current"}
+        db.execute("INSERT INTO turns VALUES (?,?,?,?)", (payload["session_id"], "current", "a",
+                   json.dumps({"work_binding":{"kind":"explicit","task_id":"a"}})))
+        db.execute("INSERT INTO work VALUES ('a','{}',?,'completed','now')",
+                   (json.dumps({"cleanup":{"complete":True,"binding_released":True}}),))
+        with mock.patch.object(h, "measurement_store", return_value=(module,store)):
+            def stop(**changes):
+                return h.hook({**payload,**changes}, self.root, self.f.root/"records")
+            self.assertEqual(stop(), {})
+            for other in [{"turn_id":None}, {"turn_id":"later"}, {"session_id":"another"}]:
+                self.assertIn("systemMessage", stop(**other))
+            db.execute("UPDATE work SET outcome=?", (json.dumps({"cleanup":{"complete":True}}),))
+            self.assertIn("systemMessage", stop())
+            db.execute("UPDATE work SET metadata=?", (json.dumps({"read_only":True}),))
+            self.assertEqual(stop(), {})
+            db.execute("INSERT INTO outbox VALUES ('a','{}')")
+            self.assertIn("systemMessage", stop())
+            db.execute("DELETE FROM outbox")
+            db.execute("INSERT INTO outbox VALUES ('other',?)",
+                       (json.dumps({"session_id":payload["session_id"],"measurement_turns":["current"]}),))
+            self.assertIn("systemMessage", stop())
+            db.execute("DELETE FROM outbox")
+            db.execute("UPDATE work SET state='reopened'")
+            self.assertIn("systemMessage", stop())
+            db.execute("UPDATE work SET state='completed'")
+            db.execute("UPDATE turns SET data='{}'")
+            self.assertIn("systemMessage", stop())
+
     def test_unbound_guidance_and_context_have_no_inspection(self):
         with mock.patch.object(h.c, "check_scope", side_effect=AssertionError("unbound must not inspect")):
             self.assertNotIn("decision", h.hook(self.payload, self.root))

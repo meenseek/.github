@@ -131,13 +131,39 @@ def notify_ledger(stage):
         pass
 
 
+def closed_turn(store, payload):
+    """Only a completed, explicitly attributed turn can explain a released pointer."""
+    with store.connection() as db:
+        row = db.execute("""
+            SELECT w.id, w.metadata, w.outcome, t.data
+            FROM turns t JOIN work w ON w.id=t.work_id
+            WHERE t.session=? AND t.id=? AND w.state='completed' AND w.cleanup_at IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM outbox o WHERE o.id=w.id
+                  OR (json_extract(o.data,'$.session_id')=t.session
+                      AND EXISTS (SELECT 1 FROM json_each(o.data,'$.measurement_turns') WHERE value=t.id))
+              )
+        """, (payload["session_id"], payload["turn_id"])).fetchone()
+    if row is None:
+        return False
+    if json.loads(row["data"]).get("work_binding") != {"kind": "explicit", "task_id": row["id"]}:
+        return False
+    cleanup = json.loads(row["outcome"]).get("cleanup")
+    return (isinstance(cleanup, dict) and cleanup.get("complete") is True
+            and (cleanup.get("binding_released") is True or json.loads(row["metadata"]).get("read_only") is True))
+
+
 def measurement_event(payload, explicit_root=None):
     try:
         bound = measurement_store(explicit_root)
         if bound:
             module, store = bound
             store.reconcile_cleanup()
-            return module.consume_hook(payload, store)
+            measured = module.consume_hook(payload, store)
+            if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
+                # Private observation, consumed here before constructing host output.
+                measured["_closed_turn"] = closed_turn(store, payload)
+            return measured
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         event = payload.get("hook_event_name")
@@ -500,6 +526,7 @@ def waiting_ready_to_close(state, filename, cwd):
 
 def _hook(payload, root=ROOT, measurement_root=None):
     measured = measurement_event(payload, measurement_root) if measurement_root is not None or root == ROOT else {}
+    closed = measured.pop("_closed_turn", False)
     event = payload.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit", "Stop"}: return measured
     filename = pointer(root, c.text(payload.get("session_id")))
@@ -521,6 +548,8 @@ def _hook(payload, root=ROOT, measurement_root=None):
             except (c.CompletionError, OSError, ValueError, TypeError, KeyError) as exc:
                 context += "\n기존 목표 연결 미확인: " + str(exc)[:1000] + ". 이 오류로 다른 독립 작업의 승인 상태를 추정하지 마세요."
         return {**measured, "hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+    if closed and not filename.exists():
+        return measured
     result = stop_result(payload, filename, cwd, measurement_root)
     if measured.get("systemMessage"):
         result["systemMessage"] = (measured["systemMessage"] + " " + result.get("systemMessage", "")).strip()
