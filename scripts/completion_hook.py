@@ -11,9 +11,12 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import stat
+import subprocess
 from subprocess import TimeoutExpired
 import sys
 import tempfile
+import time
 
 # Hook observations must not create repository bytecode artifacts.
 sys.dont_write_bytecode = True
@@ -88,6 +91,46 @@ def measurement_store(explicit_root=None):
     return (module, store) if store is not None else None
 
 
+LEDGER_ALERTS = {
+    "record": ("작업 원장 기록 오류", "기록이 빠질 수 있습니다. Codex에 ‘원장 연결과 누락 확인’을 요청하세요."),
+    "hold": ("원장 저장 실패로 정리 보류", "남은 기록을 보존했습니다. Codex에 ‘원장 확인 후 정리 재개’를 요청하세요."),
+    "pending": ("작업 원장 반영 대기", "정리는 끝났지만 기록을 확인하지 못했습니다. Codex에 ‘원장 반영 확인’을 요청하세요."),
+}
+
+
+def notify_ledger(stage):
+    """Use static lock-screen text and a per-login cooldown independent of the ledger."""
+    if not sys.platform.startswith("linux"):
+        return
+    title, body = LEDGER_ALERTS[stage]
+    try:
+        runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        info = runtime.lstat()
+        if (not runtime.is_absolute() or not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o077):
+            return
+        marker = runtime / ("codex-ledger-" + stage)
+        fd = os.open(marker, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or os.pread(fd, 2, 0) not in (b"", b"1")):
+                return
+            if info.st_size and 0 <= time.time() - info.st_mtime < 300:
+                return
+            sent = subprocess.run(
+                ["/usr/bin/notify-send", "--app-name=Codex", "--icon=dialog-warning", "--print-id", title, body],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1)
+            if sent.returncode == 0 and sent.stdout.strip().isdigit() and int(sent.stdout) > 0:
+                os.write(fd, b"1")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, TimeoutExpired):
+        # The hook or command result still reports the original failure.
+        pass
+
+
 def measurement_event(payload, explicit_root=None):
     try:
         bound = measurement_store(explicit_root)
@@ -97,14 +140,16 @@ def measurement_event(payload, explicit_root=None):
             return module.consume_hook(payload, store)
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
-        # Report at intake, including in an already open chat. Don't repeat at
-        # session start, on every tool call, or in a Stop continuation.
-        if payload.get("hook_event_name") == "UserPromptSubmit":
+        event = payload.get("hook_event_name")
+        # Only the installed observer reports end-of-turn failures to the desktop.
+        if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
+            if explicit_root is None:
+                notify_ledger("record")
             # SQLite extended result codes retain the primary code in the low byte.
             readonly = (getattr(exc, "errno", None) == errno.EROFS or
                         (getattr(exc, "sqlite_errorcode", 0) & 0xff) == sqlite3.SQLITE_READONLY)
-            reason = ("작업 기록 저장소가 읽기 전용입니다. 디스크 연결 상태를 확인하세요."
-                      if readonly else "작업 기록을 처리하지 못했습니다. 관측 훅의 오류를 확인하세요.")
+            reason = ("작업 원장이 읽기 전용입니다. 디스크 연결 상태를 확인하세요."
+                      if readonly else "작업 원장 처리에 실패했습니다. 원장 연결과 미반영 기록을 확인하세요.")
             return {"systemMessage": reason + " 이번 요청의 사용량과 도구 실행 기록이 누락될 수 있습니다."}
     return {}
 
@@ -116,25 +161,32 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
         if Path(binding_path).parent != ROOT:
             return
         bound = measurement_store()
-        if bound:
-            _, store = bound
-            if preparing:
-                store.remember_cleanup(state["task_id"], {**answer,
-                    'session_id':state['session_id'],
-                    "binding_path": str(binding_path),
-                    "record_root": scope.get("record_root", {}).get("path")})
-            else:
-                return store.finish_cleanup(state["task_id"], answer)
+        if not bound:
+            return
+        _, store = bound
+        if preparing:
+            store.remember_cleanup(state["task_id"], {**answer,
+                'session_id':state['session_id'],
+                "binding_path": str(binding_path),
+                "record_root": scope.get("record_root", {}).get("path")})
+            return
+        observed = store.finish_cleanup(state["task_id"], answer)
+        if observed.get("recorded") is not False:
+            return observed
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         if preparing:
             if bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
                 raise c.CompletionError(str(exc)) from exc
+            notify_ledger("hold")
             raise c.CompletionError(
                 f"작업 원장에 정리 정보를 저장하지 못해 삭제를 보류했습니다 ({type(exc).__name__}). "
                 "원장 쓰기와 업무 연결을 확인한 뒤 현재 pointer SHA와 원래 업무의 "
                 "--work-turn을 지정해 같은 정리 명령을 다시 실행하세요.") from exc
         # Deletion already succeeded. The owner can replay the prepared handoff.
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
+        observed = {"recorded": False, "metadata_pending": True}
+    notify_ledger("pending")
+    return {**observed, "warning": LEDGER_ALERTS["pending"][1]}
 
 
 @contextmanager
@@ -469,6 +521,13 @@ def _hook(payload, root=ROOT, measurement_root=None):
             except (c.CompletionError, OSError, ValueError, TypeError, KeyError) as exc:
                 context += "\n기존 목표 연결 미확인: " + str(exc)[:1000] + ". 이 오류로 다른 독립 작업의 승인 상태를 추정하지 마세요."
         return {**measured, "hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
+    result = stop_result(payload, filename, cwd, measurement_root)
+    if measured.get("systemMessage"):
+        result["systemMessage"] = (measured["systemMessage"] + " " + result.get("systemMessage", "")).strip()
+    return result
+
+
+def stop_result(payload, filename, cwd, measurement_root):
     if not filename.exists():
         return {"systemMessage": "정리 완료 검증에 연결되지 않은 세션입니다. 정리 의도가 있으면 먼저 arm/bind 하세요. 미연결 상태는 완료 보증이 아닙니다."}
     try:

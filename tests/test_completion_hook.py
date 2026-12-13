@@ -21,6 +21,39 @@ spec = importlib.util.spec_from_file_location("hook", SCRIPT)
 h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 
 
+class LedgerNotificationTests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime)))
+        self.enterContext(mock.patch.object(h.sys, "platform", "linux"))
+        self.send = self.enterContext(mock.patch.object(h.subprocess, "run"))
+        self.sent = subprocess.CompletedProcess([], 0, stdout=b"42\n")
+        self.send.return_value = self.sent
+
+    def test_only_accepted_notices_start_the_per_stage_cooldown(self):
+        self.send.side_effect = [FileNotFoundError(), subprocess.TimeoutExpired("notify-send", 1),
+                                 subprocess.CompletedProcess([], 1), self.sent, self.sent, self.sent]
+        for _ in range(5):
+            h.notify_ledger("record")
+        self.assertEqual(self.send.call_count, 4)
+        h.notify_ledger("hold")
+        self.assertEqual(self.send.call_count, 5)
+        os.utime(self.runtime / "codex-ledger-record", (0, 0))
+        h.notify_ledger("record")
+        self.assertEqual(self.send.call_count, 6)
+        for call in self.send.call_args_list:
+            self.assertEqual(call.args[0][0], "/usr/bin/notify-send")
+            self.assertLessEqual(call.kwargs["timeout"], 1)
+
+    def test_marker_cannot_redirect_writes(self):
+        target = self.runtime / "keep"
+        target.write_bytes(b"preserve")
+        (self.runtime / "codex-ledger-record").symlink_to(target)
+        h.notify_ledger("record")
+        self.send.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"preserve")
+
+
 class HookTests(unittest.TestCase):
     def test_measurement_store_uses_selected_owner_without_archive(self):
         owner = self.f.root / "operations"
@@ -86,7 +119,7 @@ class HookTests(unittest.TestCase):
         self.assertIn('systemMessage', result)
         self.assertNotIn('decision', result)
 
-    def test_measurement_warning_is_safe_and_limited_to_intake(self):
+    def test_explicit_store_warning_is_safe_and_limited_to_intake(self):
         sqlite_error = h.sqlite3.OperationalError("sensitive")
         sqlite_error.sqlite_errorcode = h.sqlite3.SQLITE_READONLY_DBMOVED
         for error, readonly in [(OSError(errno.EROFS, "sensitive"), True),
@@ -102,11 +135,34 @@ class HookTests(unittest.TestCase):
                 self.assertNotIn("decision", result)
                 self.assertIn(h.GUIDANCE, result["hookSpecificOutput"]["additionalContext"])
                 self.assertNotIn("사용량", run("Stop").get("systemMessage", ""))
+        self.notify.assert_not_called()  # explicit test store
+
+    def test_installed_observer_warns_without_replacing_stop_decision(self):
+        self.arm_bind(finalize=False)
+        with mock.patch.object(h, "ROOT", self.root), \
+             mock.patch.object(h, "measurement_store", side_effect=OSError("private")):
+            for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+                result = h.hook({**self.payload, "hook_event_name": event}, self.root)
+        self.assertEqual(result["decision"], "block")
+        self.assertIn("원장", result["systemMessage"])
+        self.assertNotIn("private", str(result))
+        self.assertEqual(self.notify.call_args_list, [mock.call("record"), mock.call("record")])
+
+    def test_unrecorded_cleanup_preserves_owner_pending_fields_and_warns(self):
+        store = mock.Mock()
+        store.finish_cleanup.return_value = {"recorded": False, "attribution_pending": True}
+        with mock.patch.object(h, "ROOT", self.root), mock.patch.object(h, "measurement_store", return_value=(None, store)):
+            result = h.measurement_cleanup({"task_id": "private"}, {}, binding_path=self.state)
+        self.assertTrue(result["attribution_pending"])
+        self.assertIn("원장", result["warning"])
+        self.notify.assert_called_once_with("pending")
 
     def test_missing_optional_companion_keeps_observation_nonblocking(self):
         with mock.patch.object(h,'__file__',str(self.f.root/'.github/scripts/completion_hook.py')):
             self.assertIsNone(h.measurement_store())
+            self.assertEqual(h.measurement_event(self.payload), {})
             self.assertEqual(h.measurement_event(self.payload,self.f.root/'observations'),{})
+            self.notify.assert_not_called()
             with mock.patch.object(h, 'ROOT', self.root):
                 self.assertIsNone(h.measurement_cleanup({}, {}, binding_path=self.state, preparing=True))
 
@@ -122,6 +178,7 @@ class HookTests(unittest.TestCase):
         error = json.loads(output.getvalue())['error']
         self.assertIn('--work-turn', error)
         self.assertNotIn('private path', error)
+        self.notify.assert_called_once_with("hold")
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_measurement_without_record_root_recovers_after_post_cleanup_callback_fails(self):
@@ -134,14 +191,17 @@ class HookTests(unittest.TestCase):
         argv=['--bindings',str(self.root),'complete','--session',self.f.seed['session_id'],
               '--expected-sha256',h.c.sha(self.state.read_bytes()),*self.goal_args(),*self.completion_args()]
         with mock.patch.object(h,'ROOT',self.root),mock.patch.object(h,'measurement_store',return_value=(module,store)),\
-                mock.patch.object(store,'finish_cleanup',side_effect=OSError('synthetic interrupted observer')),redirect_stdout(io.StringIO()):
+             mock.patch.object(store,'finish_cleanup',side_effect=OSError('synthetic interrupted observer')),redirect_stdout(io.StringIO()) as output:
             self.assertEqual(h.main(argv),0)
+        self.notify.assert_called_once_with("pending")
+        self.assertFalse(json.loads(output.getvalue())["work_measurement"]["recorded"])
         self.assertFalse(self.state.exists())
         self.assertEqual(store.report()['tasks'][0]['state'],'working')
         store.reconcile_cleanup()
         self.assertEqual(store.report()['tasks'][0]['state'],'completed')
 
     def setUp(self):
+        self.notify = self.enterContext(mock.patch.object(h, "notify_ledger"))
         self.fixture = fixture_module.CompletionTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
