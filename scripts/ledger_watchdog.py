@@ -75,12 +75,13 @@ def write(path, data, expected=None):
         Path(tmp).unlink(missing_ok=True)
 
 
-def queue(folder, code):
+def queue(folder, code, *, transition=False):
     """Only a newly queued notification needs an immediate watchdog wake-up."""
     if code not in NOTICES:
         raise ValueError("unsupported notice")
     last = folder / (code + ".sent")
-    if code in {"record", "hold", "review", "pending", "replay"} and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300:
+    if (not transition and code in {"record", "hold", "review", "pending", "replay"}
+            and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300):
         return False
     try:
         fd = os.open(folder / (code + ".pending"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -218,6 +219,20 @@ def observe(state, code, failed, *, repaired=False):
     elif code in incidents or repaired:
         queue(WATCH, code + "-ok")
         incidents.pop(code, None)
+
+def observe_problems(state, code, keys):
+    """A shrinking backlog is progress. Only new problems need a new alert."""
+    incidents = state.setdefault("incidents", {})
+    field = code + "_notified"
+    if not keys:
+        state.pop(field, None)
+        observe(state, code, False)
+        return
+    if code not in incidents or set(keys) - set(state.get(field, keys)):
+        queue(WATCH, code)
+        incidents[code] = time.time()
+    state[field] = sorted(keys)
+
 
 def observer():
     # Import independently of the application process and leave a detached mount untouched.
@@ -522,9 +537,10 @@ def inspect_ledger(state):
     except ERRORS:
         handoff_failed = True
     try:
-        observe(state, "source", inspect_sources(module, store, state))
+        failed = inspect_sources(module, store, state)
+        observe_problems(state, "source", state["problems"] if failed else [])
     except ERRORS:
-        observe(state, "source", True)
+        observe_problems(state, "source", ["inspection"])
     inspect_execution(store, state, handoff_failed=handoff_failed)
 
 def check_recovery(state):
@@ -536,14 +552,22 @@ def check_recovery(state):
         jobs = list((ROOT / "ledger-retry").glob("*.json"))
         status = properties(SERVICE)
         failed = status.get("Result") != "success"
+        now = time.time()
         if jobs:
-            state.setdefault("waiting", time.time())
-            if (failed or time.time() - state["waiting"] > 120) and status["ActiveState"] not in {"active", "activating"}:
+            # Carry over the old single timestamp only when migrating the previous state.
+            since = state.get("waiting_since")
+            waiting = {job.stem: (since.get(job.stem, now) if since is not None else state.get("waiting", now))
+                       for job in jobs}
+            state["waiting_since"] = waiting
+            state["waiting"] = min(waiting.values())
+            if (failed or now - state["waiting"] > 120) and status["ActiveState"] not in {"active", "activating"}:
                 ctl("start", "--no-block", SERVICE)
         else:
             state.pop("waiting", None)
+            state.pop("waiting_since", None)
         observe(state, "service", failed)
-        observe(state, "backlog", time.time() - state.get("waiting", time.time()) > 900)
+        overdue = [key for key, at in state.get("waiting_since", {}).items() if now - at > 900]
+        observe_problems(state, "backlog", overdue)
     except ERRORS:
         observe(state, "timer", True)
 
