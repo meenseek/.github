@@ -81,6 +81,54 @@ class WatchdogTests(unittest.TestCase):
         self.assertFalse((self.root / "slack.failed").exists())
         self.assertFalse(list(self.root.glob("*.pending")))
 
+    def test_unchanged_execution_alerts_are_not_resent_after_restarts(self):
+        start = 1_800_000_000
+        for code in ("silent", "assignment"):
+            with self.subTest(code=code), mock.patch.object(v.time, "time") as clock:
+                self.post.reset_mock()
+                state = {}
+                clock.return_value = start
+                v.observe(state, code, True)
+                v.deliver(self.root)
+                self.post.assert_called_once()
+                for elapsed in (60, 3600, 86400):
+                    clock.return_value = start + elapsed
+                    state = json.loads(json.dumps(state))  # new invocation reloads health state
+                    v.observe(state, code, True)
+                    v.deliver(self.root)
+                self.post.assert_called_once()
+                v.observe(state, code, False)
+                v.deliver(self.root)
+                self.assertIn(v.NOTICES[code + "-ok"], self.post.call_args.args[0])
+                clock.return_value += 60
+                v.observe(state, code, True)
+                v.deliver(self.root)
+                self.assertIn(v.NOTICES[code], self.post.call_args.args[0])
+                self.assertEqual(self.post.call_count, 3)
+
+    def test_unacked_execution_alert_still_retries(self):
+        state = {}
+        self.post.side_effect = [False, True]
+        v.observe(state, "silent", True)
+        v.deliver(self.root)
+        self.assertTrue((self.root / "silent.pending").exists())
+        v.observe(state, "silent", True)
+        v.deliver(self.root)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn(v.NOTICES["silent"], self.post.call_args.args[0])
+        self.assertFalse((self.root / "silent.pending").exists())
+
+    def test_critical_ledger_alert_keeps_its_reminder(self):
+        with mock.patch.object(v.time, "time") as clock:
+            clock.return_value = 1_800_000_000
+            state = {}
+            v.observe(state, "ledger", True)
+            v.deliver(self.root)
+            clock.return_value += 3600
+            v.observe(state, "ledger", True)
+            v.deliver(self.root)
+            self.assertEqual(self.post.call_count, 2)
+
     def test_slack_outage_recurrence_is_last_and_no_stale_success(self):
         state = {}
         v.observe(state, "ledger", True)
@@ -190,6 +238,60 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual([call.args[1]["session"] for call in checked.call_args_list], ["s","u","s"])
             self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
             self.assertEqual(checked.call_count, 4)
+
+    def test_missing_tail_waits_for_full_restore_and_announces_once(self):
+        prefix = self.path.read_bytes()
+        line = json.dumps(dict(type="event_msg", timestamp="2030-01-01T00:02:00Z",
+                               payload=dict(type="task_complete", turn_id="t"))).encode() + b"\n"
+        self.path.write_bytes(prefix + line[:17])
+        self.store.sync("s", self.path)
+        parked = self.path.rename(self.root / "parked")
+
+        def inspect():
+            v.inspect_sources(self.module, self.store, self.state)
+            v.observe_problems(self.state, "source", self.state["problems"])
+
+        with mock.patch.object(v, "queue") as notice:
+            inspect()
+            parked.rename(self.path)
+            for suffix in (b"", line[:5], line[:17]):
+                self.path.write_bytes(prefix + suffix)
+                os.utime(self.path, (time.time() - 200,) * 2)
+                inspect()
+                self.assertTrue(self.state["problems"])
+            notice.assert_called_once_with(self.root, "source")
+            self.path.write_bytes(prefix + line)
+            os.utime(self.path, (time.time() - 200,) * 2)
+            inspect()
+            inspect()
+            self.assertFalse(self.state["problems"])
+            self.assertEqual([c.args[1] for c in notice.call_args_list], ["source", "source-ok"])
+
+    def check_recent_restore(self, *, replaced):
+        prefix = self.path.read_bytes()
+        full = prefix + b'{"type":"event_msg","timestamp":"2030-01-01T00:00:05Z","payload":{}}\n'
+        tail = full[:len(prefix) + 17]
+        self.path.write_bytes(tail)
+        self.store.sync("s", self.path)
+        if replaced:
+            parked = self.path.rename(self.root / "parked")
+            self.path.write_bytes(full)
+        else:
+            self.path.write_bytes(prefix[:-1])
+        self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+        if replaced:
+            parked.replace(self.path)
+        self.path.write_bytes(tail)
+        self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
+        self.path.write_bytes(full)
+        os.utime(self.path, (time.time()-200,) * 2)
+        self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
+
+    def test_recent_partial_restore_after_truncation_is_still_pending(self):
+        self.check_recent_restore(replaced=False)
+
+    def test_recent_partial_restore_after_replacement_is_still_pending(self):
+        self.check_recent_restore(replaced=True)
 
     def test_previous_source_identity_must_be_preserved(self):
         v.catch_up(self.store, "s", self.path)

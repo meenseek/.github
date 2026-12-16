@@ -216,7 +216,11 @@ def check_watch(state):
 def observe(state, code, failed, *, repaired=False):
     incidents = state.setdefault("incidents", {})
     if failed:
-        if code not in incidents or time.time() - incidents[code] >= 3600:
+        # These checks report aggregate conditions: elapsed time alone is not a new incident.
+        already_open = code in incidents
+        repeat_due = (already_open and code not in {"silent", "assignment"}
+                      and time.time() - incidents[code] >= 3600)
+        if not already_open or repeat_due:
             queue(WATCH, code)
             incidents[code] = time.time()
     elif code in incidents or repaired:
@@ -349,14 +353,19 @@ def inspect_sources(module, store, state):
         try:
             info = path.lstat()
             if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
-                    or (info.st_dev, info.st_ino) != (row["device"], row["inode"]) or info.st_size < row["offset"]):
+                    or (info.st_dev, info.st_ino) != (row["device"], row["inode"])):
                 raise ValueError("source identity changed")
-            mark(path, "identity", False)
+            data = json.loads(row["data"])
+            if info.st_size < module.observed_size(row, data):
+                # The cursor alone cannot prove that the unread tail was restored.
+                mark(path, "append", True)
+                continue
             if info.st_size > row["offset"]:
-                last = json.loads(row["data"]).get("last_scan_at")
+                last = data.get("last_scan_at")
                 if now - info.st_mtime >= 90 or (last and now - dt.datetime.fromisoformat(last).timestamp() > 180):
                     changed.append((row["session"], path, row["parent_session"]))
             else:
+                mark(path, "identity", False)
                 mark(path, "append", False)
                 if now - info.st_mtime >= 90:
                     quiet.append(row)
@@ -383,6 +392,7 @@ def inspect_sources(module, store, state):
         try:
             offset = known.get(str(path), {}).get("offset", 0)
             if catch_up(store, session, path, parent=parent):
+                mark(path, "identity", False)
                 mark(path, "append", False)
             else:
                 with store.connection() as db:
