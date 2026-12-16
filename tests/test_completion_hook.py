@@ -194,14 +194,75 @@ class LedgerNotificationTests(unittest.TestCase):
     def test_only_new_alerts_wake_the_watchdog(self):
         folder = self.runtime / "ledger-watch"
         folder.mkdir(mode=0o700)
+        h.defer_ledger(dict(session_id="s"), source=True)
         with mock.patch.object(h, "wake_watchdog") as wake:
             self.assertTrue(h.notify_ledger("review"))
             self.assertTrue(h.notify_ledger("review"))
             (folder / "review.pending").rename(folder / "review.sent")
-            self.assertTrue(h.notify_ledger("review"))
+            self.assertFalse(h.notify_ledger("review"))
             wake.assert_called_once_with()
             self.assertTrue(h.notify_ledger("recovered"))
             self.assertEqual(wake.call_count, 2)
+            self.assertTrue(h.notify_ledger("recovered"))
+            self.assertEqual(wake.call_count, 2)
+
+    def test_quiet_episode_does_not_borrow_a_delivered_warning(self):
+        self.assertTrue(h.defer_ledger(dict(session_id="s"), source=True, warning="record"))
+        self.assertTrue(h.notify_ledger("recovered"))
+        self.assertTrue(h.defer_ledger(dict(session_id="s"), source=True, warning="record"))
+        self.assertTrue(h.notify_ledger("recovered"))
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_start_and_prompt_survive_brief_lock_without_retry_or_failure_message(self):
+        busy = h.sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = h.sqlite3.SQLITE_BUSY
+        module, store = mock.Mock(), mock.Mock()
+        module.consume_hook.return_value = {"hookSpecificOutput": {"additionalContext":"guidance"}}
+        for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+            with mock.patch.object(h, "measurement_store", side_effect=[busy, (module,store)]) as open_store:
+                self.assertEqual(h.measurement_event(dict(session_id="s", hook_event_name=event)),
+                                 module.consume_hook.return_value)
+                self.assertEqual(open_store.call_count, 2)
+        self.assertFalse((self.runtime / "ledger-retry").exists())
+        self.send.assert_not_called()
+
+    def test_retry_without_warning_is_silent_even_if_another_session_is_blocked(self):
+        folder = self.runtime / "ledger-watch"
+        folder.mkdir(mode=0o700)
+        directory = self.runtime / "ledger-retry"
+        module, store = mock.Mock(), mock.MagicMock()
+        module.__file__ = __file__
+        store.pending.return_value = {"unbound":[]}
+        with mock.patch.object(h, "wake_watchdog"), mock.patch.object(h, "measurement_store",
+                return_value=(module,store)), mock.patch.object(h, "replay_source") as replay:
+            replay.return_value = (set(), False)
+            error = h.sqlite3.OperationalError("busy")
+            error.sqlite_errorcode = h.sqlite3.SQLITE_BUSY
+            with mock.patch.object(h, "measurement_store", side_effect=error):
+                for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+                    h.measurement_event(dict(session_id="quiet", hook_event_name=event))
+            self.assertEqual(len(list(directory.glob("*.json"))), 1)
+            h.recover_ledger()
+            self.assertFalse(list(directory.glob("*.json")))
+            self.assertFalse(list(folder.glob("*.pending")))
+            h.defer_ledger(dict(session_id="quiet"), source=True)
+            h.defer_ledger(dict(session_id="blocked"), source=True)
+            replay.side_effect = [ValueError(), (set(),False)]
+            h.recover_ledger()
+            self.assertEqual(len(list(directory.glob("*.json"))), 1)
+            self.assertEqual(list(folder.glob("*.pending")), [folder/"review.pending"])
+            replay.side_effect = None
+            h.recover_ledger()
+            self.assertFalse(list(directory.glob("*.json")))
+            self.assertTrue((folder/"recovered.pending").exists())
+            self.assertFalse((directory/".alerted").exists())
+
+    def test_recovery_retry_keeps_warning_until_transport_accepts_it(self):
+        self.send.side_effect = [self.sent, FileNotFoundError(), self.sent]
+        h.defer_ledger(dict(session_id="s"), source=True, warning="record")
+        self.assertFalse(h.notify_ledger("recovered"))
+        self.assertTrue(h.notify_ledger("recovered"))
+        self.assertEqual(self.send.call_count, 3)
 
     def test_enrolled_alert_is_queued_without_desktop_or_network_call(self):
         folder = self.runtime / "ledger-watch"
@@ -794,11 +855,12 @@ class HookTests(unittest.TestCase):
     def test_unrecorded_cleanup_preserves_owner_pending_fields_and_warns(self):
         store = mock.Mock()
         store.finish_cleanup.return_value = {"recorded": False, "attribution_pending": True}
-        with mock.patch.object(h, "ROOT", self.root), mock.patch.object(h, "measurement_store", return_value=(None, store)):
+        with mock.patch.object(h, "ROOT", self.root), mock.patch.object(h, "send_ledger_notice") as notice, \
+                mock.patch.object(h, "measurement_store", return_value=(None, store)):
             result = h.measurement_cleanup({"task_id": "private"}, {}, binding_path=self.state)
         self.assertTrue(result["attribution_pending"])
         self.assertIn("원장", result["warning"])
-        self.notify.assert_called_once_with("pending")
+        notice.assert_called_once_with("pending")
 
     def test_missing_optional_companion_keeps_observation_nonblocking(self):
         with mock.patch.object(h,'__file__',str(self.f.root/'.github/scripts/completion_hook.py')):

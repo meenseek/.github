@@ -135,6 +135,28 @@ def watch_signal(session, event="UserPromptSubmit"):
 
 
 def notify_ledger(stage, *, transition=False):
+    """Pair the aggregate recovery with an accepted warning in this retry batch.
+
+    Call under the retry lock. The empty marker survives restarts and partial
+    progress, independently of the delivery cooldown and the review causes.
+    """
+    directory = ROOT / "ledger-retry"
+    marker = directory / ".alerted"
+    if stage == "recovered":
+        if not marker.exists():
+            return True  # A quiet retry needs no transport to finish.
+        if not send_ledger_notice(stage):
+            return False
+        marker.unlink()
+        return True
+    if not send_ledger_notice(stage, transition=transition):
+        return False
+    if not marker.exists() and any(directory.glob("*.json")):
+        marker.touch(mode=0o600, exist_ok=False)
+    return True
+
+
+def send_ledger_notice(stage, *, transition=False):
     """Use static lock-screen text and a per-login cooldown independent of the ledger."""
     if not sys.platform.startswith("linux"):
         return
@@ -148,9 +170,10 @@ def notify_ledger(stage, *, transition=False):
             spec = importlib.util.spec_from_file_location("ledger_alert", delivery)
             relay = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(relay)
-            if relay.queue(folder, stage, transition=transition):
+            queued = relay.queue(folder, stage, transition=transition)
+            if queued:
                 wake_watchdog()
-            return True
+            return queued is not None
         except (OSError, ValueError, ImportError):
             print('{"ledger_alert":"pending"}', file=sys.stderr)
             return False
@@ -236,29 +259,42 @@ def retryable_lock(exc):
             and (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
 
 
+def record_event(payload, explicit_root):
+    bound = measurement_store(explicit_root)
+    if not bound:
+        return {}
+    module, store = bound
+    store.reconcile_cleanup()
+    measured = module.consume_hook(payload, store)
+    if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
+        # Private observation, consumed here before constructing host output.
+        measured["_closed_turn"] = closed_turn(store, payload)
+        if not measured["_closed_turn"] and unbound_intake(store, payload):
+            measured["_binding_reminder"] = binding_reminder(payload)
+    return measured
+
+
 def measurement_event(payload, explicit_root=None):
+    event = payload.get("hook_event_name")
+    started = time.monotonic()
     try:
-        bound = measurement_store(explicit_root)
-        if bound:
-            module, store = bound
-            store.reconcile_cleanup()
-            measured = module.consume_hook(payload, store)
-            if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
-                # Private observation, consumed here before constructing host output.
-                measured["_closed_turn"] = closed_turn(store, payload)
-                if not measured["_closed_turn"] and unbound_intake(store, payload):
-                    measured["_binding_reminder"] = binding_reminder(payload)
-            return measured
+        try:
+            return record_event(payload, explicit_root)
+        except sqlite3.OperationalError as exc:
+            # Only the live hook can supply the intake and Stop evidence. Give
+            # brief contention one new connection before deferring transcript work.
+            if (explicit_root is not None or event not in {"SessionStart", "UserPromptSubmit", "Stop"}
+                    or not retryable_lock(exc) or time.monotonic() - started > 5):
+                raise
+            return record_event(payload, explicit_root)
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
-        event = payload.get("hook_event_name")
-        queued = False
+        report = event in {"UserPromptSubmit", "Stop"}
         if explicit_root is None and event in {"SessionStart", "UserPromptSubmit", "Stop"}:
-            queued = defer_ledger(payload, source=True)
+            quiet = retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()
+            defer_ledger(payload, source=True, warning="record" if report and not quiet else None)
         # Only the installed observer reports end-of-turn failures to the desktop.
         if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
-            if explicit_root is None and not (queued and retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
-                notify_ledger("record")
             # SQLite extended result codes retain the primary code in the low byte.
             readonly = (getattr(exc, "errno", None) == errno.EROFS or
                         (getattr(exc, "sqlite_errorcode", 0) & 0xff) == sqlite3.SQLITE_READONLY)
@@ -297,8 +333,7 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
         if preparing:
             if bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
                 raise c.CompletionError(str(exc)) from exc
-            defer_ledger(state, answer, preparing=True)
-            notify_ledger("hold")
+            defer_ledger(state, answer, preparing=True, warning="hold")
             raise c.CompletionError(
                 f"작업 원장에 정리 정보를 저장하지 못해 삭제를 보류했습니다 ({type(exc).__name__}). "
                 "자동 복구가 설치된 환경에서는 재시도합니다. 수동 재개 시 현재 pointer SHA와 원래 업무의 "
@@ -307,8 +342,9 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         observed = {"recorded": False, "metadata_pending": True}
     if state.get("scope"):
-        defer_ledger(state, answer)
-    notify_ledger("pending")
+        defer_ledger(state, answer, warning="pending")
+    else:
+        send_ledger_notice("pending")
     return {**observed, "warning": LEDGER_ALERTS["pending"][1]}
 
 
@@ -345,7 +381,7 @@ def replace(filename, value, expected):
 RETRY_ERRORS = (c.CompletionError, OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error)
 
 
-def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False):
+def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None):
     """Store retry coordinates only. Never stage user text, API arguments or ledger rows."""
     try:
         session = c.text(state["session_id"])
@@ -397,11 +433,13 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if warning:
+                notify_ledger(warning)
             return True
     except RETRY_ERRORS:
         # Keep the foreground failure visible even if the retry directory is unavailable.
         print('{"ledger_retry":"not_saved"}', file=sys.stderr)
-        notify_ledger("review")
+        send_ledger_notice("review")
 
 
 class ReplayPending(ValueError):
@@ -628,7 +666,9 @@ def recover_ledger():
             pass
     except RETRY_ERRORS as exc:
         if not (retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
-            notify_ledger("record")
+            with locked(directory):
+                if any(directory.glob("*.json")):
+                    notify_ledger("record")
         return
     completed, blocked, batches, snapshot = [], {}, {}, {}
     for name in jobs:
@@ -681,7 +721,7 @@ def recover_ledger():
             return  # A newer trigger arrived while processing this snapshot.
         review_incidents(directory, blocked, incomplete=incomplete, single_session=len(batches) == 1)
         current = [name for name, _, _ in completed]
-        if current and notify_ledger("recovered"):
+        if current and (len(current) < len(jobs) or notify_ledger("recovered")):
             for name in current:
                 name.unlink()
 

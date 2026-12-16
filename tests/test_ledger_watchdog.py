@@ -81,6 +81,39 @@ class WatchdogTests(unittest.TestCase):
         self.assertFalse((self.root / "slack.failed").exists())
         self.assertFalse(list(self.root.glob("*.pending")))
 
+    def test_warning_precedes_recovery_during_offline_retry(self):
+        self.post.side_effect = [False, True]
+        v.queue(self.root, "record")
+        v.deliver(self.root)
+        v.queue(self.root, "recovered")
+        v.deliver(self.root)
+        message = self.post.call_args.args[0]
+        self.assertLess(message.index(v.NOTICES["record"]), message.index(v.NOTICES["recovered"]))
+        self.assertFalse(list(self.root.glob("*.pending")))
+
+    def test_new_warning_during_delivery_survives_ack(self):
+        v.queue(self.root, "review")
+        def changed(_):
+            v.queue(self.root, "review", transition=True)
+            return True
+        self.post.side_effect = changed
+        v.deliver(self.root)
+        self.assertTrue((self.root / "review.pending").exists())
+        self.post.side_effect = None
+        v.deliver(self.root)
+        self.assertFalse((self.root / "review.pending").exists())
+
+    def test_reopened_offline_batch_never_reports_stale_recovery(self):
+        for stamp in (120, 180):
+            with self.subTest(stamp=stamp), mock.patch.object(v.time, "time", return_value=100):
+                for code, at in (("record", 60), ("recovered", 120), ("record", stamp)):
+                    v.queue(self.root, code, transition=True)
+                    v.os.utime(self.root / (code + ".pending"), (at, at))
+                v.deliver(self.root)
+                message = self.post.call_args.args[0]
+                self.assertIn(v.NOTICES["record"], message)
+                self.assertNotIn(v.NOTICES["recovered"], message)
+
     def test_unchanged_execution_alerts_are_not_resent_after_restarts(self):
         start = 1_800_000_000
         for code in ("silent", "assignment"):
@@ -391,6 +424,9 @@ class LedgerTests(unittest.TestCase):
         (self.root / (v.hashlib.sha256(b"s").hexdigest()+".stop")).touch()
         for kind, intake, issues, expected in (
                 ("cron", None, [], set()), ("resume", None, [], {"assignment"}),
+                ("app_thread", None, [], {"assignment"}),
+                ("app_thread", "manual", [], {"silent", "assignment"}),
+                ("app_thread", None, ["receipt_gap_or_reset"], {"silent", "assignment"}),
                 ("unknown", None, [], {"silent", "assignment"}),
                 ("cron", "manual", [], {"silent", "assignment"}),
                 ("cron", None, ["receipt_gap_or_reset"], {"silent", "assignment"})):
@@ -453,12 +489,13 @@ class LedgerTests(unittest.TestCase):
     def test_busy_completion_lock_cannot_clear_an_assignment_incident(self):
         incident = time.time()
         self.state["incidents"] = {"assignment": incident}
-        with (mock.patch.object(v,"observer",return_value=(self.module,self.store)),
+        with ((self.root / ".lock").open("a") as lock,
+              mock.patch.object(v,"observer",return_value=(self.module,self.store)),
               mock.patch.object(self.module,"WorkStore",return_value=self.store),
               mock.patch.object(v,"verify_hooks",return_value="ok"),
-              mock.patch.object(v.fcntl,"flock",side_effect=BlockingIOError),
               mock.patch.object(v,"finish_handoffs") as attempts,
               mock.patch.object(v,"inspect_sources",return_value=False) as source):
+            v.fcntl.flock(lock, v.fcntl.LOCK_EX)
             v.inspect_ledger(self.state)
         attempts.assert_not_called()
         source.assert_called_once()
@@ -478,4 +515,4 @@ class LedgerTests(unittest.TestCase):
         path.unlink()
         v.finish_handoffs(self.store)
         self.assertFalse(self.store.report()["pending_cleanup"])
-        self.assertTrue((self.root / "recovered.pending").exists())
+        self.assertFalse((self.root / "recovered.pending").exists())

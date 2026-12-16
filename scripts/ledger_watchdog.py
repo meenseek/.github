@@ -1,5 +1,6 @@
 """One independent user-service pass. Send fixed operator text, never ledger content."""
 import datetime as dt
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import http.client
@@ -78,28 +79,38 @@ def write(path, data, expected=None):
         Path(tmp).unlink(missing_ok=True)
 
 
-def queue(folder, code, *, transition=False):
-    """Only a newly queued notification needs an immediate watchdog wake-up."""
-    if code not in NOTICES:
-        raise ValueError("unsupported notice")
-    last = folder / (code + ".sent")
-    if (not transition and code in {"record", "hold", "review", "pending", "replay"}
-            and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300):
-        return False
+@contextmanager
+def delivery_lock(folder):
+    # Serialize pending-file replacement with acknowledgement, never with HTTP.
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fd = os.open(folder / (code + ".pending"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        # A later failure may follow a queued recovery while Slack is offline.
-        # Keep the newest transition and don't let a concurrent delivery erase it.
-        write(folder / (code + ".pending"), b"")
-        return False
-    os.close(fd)
-    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        os.fsync(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
     finally:
         os.close(fd)
-    return True
+
+
+def queue(folder, code, *, transition=False):
+    """True wakes the relay, False updates pending delivery, None means suppressed."""
+    if code not in NOTICES:
+        raise ValueError("unsupported notice")
+    with delivery_lock(folder) as fd:
+        last = folder / (code + ".sent")
+        retry_warning = code in {"record", "hold", "review", "pending"}
+        recovery = folder / "recovered.pending"
+        # While offline another failure can supersede both the queued warning
+        # and its recovery. Never deliver a stale all-clear for an open batch.
+        reopened = retry_warning and recovery.exists()
+        if (not transition and not reopened and (retry_warning or code == "replay")
+                and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300):
+            return None
+        pending = folder / (code + ".pending")
+        fresh = not pending.exists()
+        write(pending, b"")
+        if reopened:
+            recovery.unlink()
+        os.fsync(fd)
+        return fresh
 
 
 def endpoint():
@@ -139,26 +150,30 @@ def message(rows):
 
 def deliver(folder):
     rows = []
-    for name in folder.glob("*.pending"):
-        info = name.lstat()
-        if name.stem in NOTICES and stat.S_ISREG(info.st_mode) and info.st_size == 0:
-            rows.append((name.stem, info.st_mtime_ns))
+    with delivery_lock(folder):
+        for name in folder.glob("*.pending"):
+            info = name.lstat()
+            if name.stem in NOTICES and stat.S_ISREG(info.st_mode) and info.st_size == 0:
+                rows.append((name.stem, info.st_mtime_ns, info.st_ino))
     if not rows:
         return
-    rows.sort(key=lambda entry: entry[1])
+    rows.sort(key=lambda entry: (entry[1], entry[0] == "recovered"))
     failed = folder / "slack.failed"
-    if failed.exists() and not any(code == "slack" for code, _ in rows):
-        rows.insert(0, ("slack", failed.stat().st_mtime_ns))
-    if not post(message([(code, stamp / 1e9) for code, stamp in rows])):
+    if failed.exists() and not any(code == "slack" for code, _, _ in rows):
+        rows.insert(0, ("slack", failed.stat().st_mtime_ns, None))
+    if not post(message([(code, stamp / 1e9) for code, stamp, _ in rows])):
         if not failed.exists():
             write(failed, b"")
         print("Slack delivery pending", file=sys.stderr)
         return
-    for code, stamp in rows:
-        write(folder / (code + ".sent"), b"")
-        pending = folder / (code + ".pending")
-        if pending.exists() and pending.lstat().st_mtime_ns == stamp:
-            pending.unlink()
+    with delivery_lock(folder):
+        for code, stamp, inode in rows:
+            write(folder / (code + ".sent"), b"")
+            pending = folder / (code + ".pending")
+            if pending.exists():
+                info = pending.lstat()
+                if (info.st_mtime_ns, info.st_ino) == (stamp, inode):
+                    pending.unlink()
     failed.unlink(missing_ok=True)
     write(folder / "accepted", b"ok")
 
@@ -452,7 +467,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
             # Automatic starts have no submit. They still require their own usage and Stop.
             kind = store.start_type(data)
-            automatic = (kind in ("heartbeat", "cron", "resume") and not data.get("issues")
+            automatic = (kind in ("heartbeat", "cron", "resume", "app_thread") and not data.get("issues")
                          and (row["session"], row["id"]) not in ambiguous
                          and (data.get("status") == "interrupted"
                               or (data.get("status") == "running" and not data.get("ended_at"))
@@ -512,10 +527,10 @@ def finish_one(store, task, proof):
     key = hashlib.sha256(json.dumps([session, proof["scope_sha256"]], separators=(",", ":")).encode()).hexdigest()
     if (ROOT / "ledger-retry" / (key + ".json")).exists():
         return
-    result = store.finish_cleanup(task, {**proof, "binding_released": True,
-                                        "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
-    if result.get("recorded") and result.get("state") != "reopened":
-        queue(WATCH, "recovered")
+    # A normal outbox handoff can race the foreground callback. Only the
+    # retry owner knows whether a warning actually preceded settlement.
+    store.finish_cleanup(task, {**proof, "binding_released": True,
+                                "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
 
 
 def ledger_error(state, exc):
