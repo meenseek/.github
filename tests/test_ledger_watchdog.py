@@ -272,6 +272,34 @@ class LedgerTests(unittest.TestCase):
             self.assertFalse(v.inspect_sources(self.module, self.store, self.state))
             self.assertEqual(checked.call_count, 4)
 
+    def test_review_covers_only_the_exact_pending_child_tail(self):
+        parent = "p"
+        meta = dict(type="session_meta", timestamp="2030-01-01T00:00:00Z",
+                    payload=dict(id="s", parent_thread_id=parent))
+        prefix = (json.dumps(meta) + "\n").encode()
+        self.path.write_bytes(prefix + b"\0" * 17)
+        self.store.sync("s", self.path, parent_session=parent, parent_turn="prior")
+        def inspect():
+            return v.inspect_sources(self.module, self.store, self.state)
+        self.assertFalse(inspect())
+        self.assertEqual(self.state["reviewable"]["source"], [])
+        os.utime(self.path, (time.time()-200,) * 2)
+        self.assertTrue(inspect())
+        self.state["reviewed"]["source"] = self.state["reviewable"]["source"]
+        self.assertFalse(inspect())
+        self.assertEqual(self.path.read_bytes(), prefix + b"\0" * 17)
+        self.path.write_bytes(prefix + b"\0" * 16 + b"{")
+        os.utime(self.path, (time.time()-200,) * 2)
+        self.assertTrue(inspect())
+        self.assertEqual(self.state["reviewed"]["source"], [])
+        self.path.write_bytes(prefix + b"\0" * 17)
+        os.utime(self.path, (time.time()-200,) * 2)
+        self.assertTrue(inspect())
+        self.state["reviewed"]["source"] = self.state["reviewable"]["source"]
+        self.assertFalse(inspect())
+        self.path.unlink()
+        self.assertTrue(inspect())
+
     def test_missing_tail_waits_for_full_restore_and_announces_once(self):
         prefix = self.path.read_bytes()
         line = json.dumps(dict(type="event_msg", timestamp="2030-01-01T00:02:00Z",
@@ -415,6 +443,41 @@ class LedgerTests(unittest.TestCase):
         v.inspect_execution(self.store,self.state)
         self.assertIn("silent",self.state["incidents"])
         self.assertIn("assignment",self.state["incidents"])
+
+    def test_new_assignment_gaps_survive_history_and_busy_handoff(self):
+        v.catch_up(self.store, "s", self.path)
+        self.state["since"] = time.time() - 1800
+        at = v.dt.datetime.fromtimestamp(time.time()-1200, v.dt.timezone.utc).isoformat()
+        data = dict(started_at=at, ended_at=at, status="completed", start_kind="resume")
+        (self.root / (v.hashlib.sha256(b"s").hexdigest()+".stop")).touch()
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates=data)
+        def check(busy=False):
+            v.inspect_execution(self.store, self.state, handoff_failed=None if busy else False)
+        with mock.patch.object(v, "queue") as notice:
+            check()
+            self.state["reviewed"]["assignment"] = self.state["reviewable"]["assignment"]
+            check(busy=True)
+            self.assertIn("assignment", self.state["incidents"])
+            self.assertEqual(self.state["assignment_notified"], [])
+            with self.store.connection(write=True) as db:
+                db.execute("UPDATE receipts SET usage='{}' WHERE turn_id='t'")
+            check()
+            self.assertEqual(notice.call_count, 2)
+            self.state["reviewed"]["assignment"] = self.state["reviewable"]["assignment"]
+            check(busy=True)
+            with self.store.connection(write=True) as db:
+                self.store._turn(db, "s", "new", updates=data)
+                db.execute("INSERT INTO receipts VALUES ('s','new','another','{}')")
+            check()
+            check()
+            self.assertEqual([call.args[1] for call in notice.call_args_list], ["assignment"] * 3)
+            with self.store.connection(write=True) as db:
+                db.execute("UPDATE receipts SET usage='{\"count\":1}' WHERE turn_id='t'")
+            check()
+            self.assertEqual(self.state["reviewed"]["assignment"], [])
+            self.assertEqual(len(self.state["assignment_notified"]), 2)
+            self.assertEqual(notice.call_count, 4)
 
     def test_automatic_starts_keep_assignment_and_receipt_boundaries(self):
         v.catch_up(self.store, "s", self.path)

@@ -346,6 +346,17 @@ def receipt_gap(store, source, activated, limit):
     return bool(expected - present)
 
 
+def fingerprint(*fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def retain_reviews(state, code, candidates):
+    """Only an explicit local review can add an exception. Never revive a retired one."""
+    reviewed = state.setdefault("reviewed", {})
+    reviewed[code] = sorted(candidates.intersection(reviewed.get(code, [])))
+    state.setdefault("reviewable", {})[code] = sorted(candidates.difference(reviewed[code]))
+
+
 def inspect_sources(module, store, state):
     now = time.time()
     since = state["since"]
@@ -358,6 +369,7 @@ def inspect_sources(module, store, state):
     # A successful visit to B must not resolve A. Keep only opaque identifiers
     # for outstanding errors, independently for append and receipt checks.
     problems = set(state.get("problems", []))
+    tails = set()
 
     def mark(path, kind, failed):
         key = hashlib.sha256((kind + str(path)).encode()).hexdigest()
@@ -367,7 +379,7 @@ def inspect_sources(module, store, state):
         path = Path(row["path"])
         try:
             info = path.lstat()
-            if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
+            if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or (info.st_dev, info.st_ino) != (row["device"], row["inode"])):
                 raise ValueError("source identity changed")
             data = json.loads(row["data"])
@@ -377,8 +389,17 @@ def inspect_sources(module, store, state):
                 continue
             if info.st_size > row["offset"]:
                 last = data.get("last_scan_at")
-                if now - info.st_mtime >= 90 or (last and now - dt.datetime.fromisoformat(last).timestamp() > 180):
-                    changed.append((row["session"], path, row["parent_session"]))
+                if now - info.st_mtime < 90 and not (last and now - dt.datetime.fromisoformat(last).timestamp() > 180):
+                    continue
+                if module.child_null_tail(row, data.get("pending_bytes", 0), info, store.source_roots):
+                    key = fingerprint(row["session"], row["parent_session"], row["parent_turn"],
+                                      row["path"], row["offset"], info.st_dev, info.st_ino,
+                                      info.st_size, info.st_ctime_ns)
+                    tails.add(key)
+                    mark(path, "identity", False)
+                    mark(path, "append", key not in state.get("reviewed", {}).get("source", []))
+                    continue
+                changed.append((row["session"], path, row["parent_session"]))
             else:
                 mark(path, "identity", False)
                 mark(path, "append", False)
@@ -443,6 +464,7 @@ def inspect_sources(module, store, state):
             mark(path, "audit", gap)
         except ERRORS:
             mark(path, "audit", True)
+    retain_reviews(state, "source", tails)
     state["problems"] = sorted(problems)
     # Ordinary tail growth between intake and Stop is normal, even on long turns.
     if batch:
@@ -453,7 +475,9 @@ def inspect_sources(module, store, state):
 def inspect_execution(store, state, *, handoff_failed=False):
     # A pulse from another session cannot hide missing lifecycle hooks.
     cutoff = state["since"]
-    missing = unbound = False
+    missing = False
+    unbound, candidates = set(), set()
+    rejected = 0
     with store.connection() as db:
         db.execute("BEGIN")
         ambiguous = store.ambiguous_usage(db)
@@ -467,6 +491,9 @@ def inspect_execution(store, state, *, handoff_failed=False):
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
             # Automatic starts have no submit. They still require their own usage and Stop.
             kind = store.start_type(data)
+            if kind == "cron" and store.quota_rejected(db, row, data):
+                rejected += 1
+                continue
             automatic = (kind in ("heartbeat", "cron", "resume", "app_thread") and not data.get("issues")
                          and (row["session"], row["id"]) not in ambiguous
                          and (data.get("status") == "interrupted"
@@ -482,14 +509,39 @@ def inspect_execution(store, state, *, handoff_failed=False):
                 if data.get("status") == "completed" and time.time() - ended > 180:
                     stop = pulse.with_suffix(".stop")
                     missing |= not stop.is_file() or stop.stat().st_mtime < ended - 90
-                if time.time() - ended > 900:
-                    unbound |= not row["work_id"] and not (automatic and kind in ("heartbeat", "cron"))
+                if (time.time() - ended > 900 and not row["work_id"]
+                        and not (automatic and kind in ("heartbeat", "cron"))):
+                    key = fingerprint(row["session"], row["id"])
+                    if (kind in ("manual", "resume") and data.get("status") == "completed"
+                            and not data.get("issues") and (row["session"], row["id"]) not in ambiguous
+                            and not data.get("work_binding") and not data.get("completion_scope")):
+                        receipts = list(map(tuple, db.execute(
+                            "SELECT response,usage FROM receipts WHERE session=? AND turn_id=? ORDER BY response",
+                            (row["session"], row["id"]))))
+                        if receipts:
+                            proof = fingerprint(key, data, receipts)
+                            candidates.add(proof)
+                            if proof in state.get("reviewed", {}).get("assignment", []):
+                                continue
+                    unbound.add(key)
         dangling = db.execute("""SELECT 1 FROM outbox WHERE json_extract(data,'$.binding_released')=1
             AND json_extract(data,'$.cleanup_observed_at') >= ? LIMIT 1""",
             (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)).fetchone()
+    state["quota_rejected"] = rejected
+    retain_reviews(state, "assignment", candidates)
     observe(state, "silent", missing)
-    if handoff_failed is not None or unbound or dangling:
-        observe(state, "assignment", bool(handoff_failed or unbound or dangling))
+    if dangling:
+        unbound.add("outbox")
+    if handoff_failed:
+        unbound.add("handoff")
+    elif handoff_failed is None:
+        if "handoff" in state.get("assignment_notified", []):
+            unbound.add("handoff")
+        if not unbound:
+            # The incident must stay open, but a cleared turn may fail again.
+            state["assignment_notified"] = []
+            return
+    observe_problems(state, "assignment", unbound)
 
 
 def finish_handoffs(store):
