@@ -281,6 +281,45 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("silent",self.state["incidents"])
         self.assertIn("assignment",self.state["incidents"])
 
+    def test_automatic_starts_keep_assignment_and_receipt_boundaries(self):
+        v.catch_up(self.store, "s", self.path)
+        now = time.time()
+        stamp = lambda age: v.dt.datetime.fromtimestamp(now-age, v.dt.timezone.utc).isoformat()
+        self.state = {"since": now-1800}
+        (self.root / (v.hashlib.sha256(b"s").hexdigest()+".stop")).touch()
+        for kind, intake, issues, expected in (
+                ("cron", None, [], set()), ("resume", None, [], {"assignment"}),
+                ("unknown", None, [], {"silent", "assignment"}),
+                ("cron", "manual", [], {"silent", "assignment"}),
+                ("cron", None, ["receipt_gap_or_reset"], {"silent", "assignment"})):
+            with self.store.connection(write=True) as db:
+                self.store._turn(db, "s", "t", updates=dict(
+                    status="completed", start_kind=kind, intake_at=intake, issues=issues,
+                    started_at=stamp(1400), ended_at=stamp(1200)))
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(set(self.state["incidents"]), expected)
+
+        with self.store.connection(write=True) as db:
+            self.store._turn(db, "s", "t", updates=dict(issues=[]))
+            db.execute("INSERT INTO receipts SELECT 'elsewhere',turn_id,response,usage FROM receipts")
+        v.inspect_execution(self.store, self.state)
+        self.assertEqual(set(self.state["incidents"]), {"silent", "assignment"})
+
+    def test_update_failure_isolated_and_no_private_details_in_alert(self):
+        with mock.patch.object(v, "observer", return_value=(self.module,self.store)), \
+             mock.patch.object(v, "verify_hooks", return_value="ok"), \
+             mock.patch.object(self.module, "WorkStore", return_value=self.store), \
+             mock.patch.object(v, "finish_handoffs", return_value=False), \
+             mock.patch.object(v, "inspect_sources", return_value=False), \
+             mock.patch.object(v, "inspect_execution") as inspect, \
+             mock.patch.dict("sys.modules", {"codex_compatibility": mock.Mock()}) as modules:
+            modules["codex_compatibility"].check.side_effect = [ValueError("private"), [], ["tool"]]
+            for expected in (True, False, True):
+                v.inspect_ledger(self.state)
+                self.assertEqual("compatibility" in self.state["incidents"], expected)
+            self.assertEqual(inspect.call_count, 3)
+            self.assertNotIn("private", v.message([("compatibility",0)]))
+
     def test_component_handoff_is_rechecked_without_inventing_an_owner(self):
         proof=dict(task_id="component",complete=True,scope_sha256="b"*64,session_id="s",
                    binding_path=str(self.root/"s.json"),measurement_turns=["t"])

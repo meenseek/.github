@@ -37,6 +37,7 @@ NOTICES = {
     "service": "복구 실행 지연 · 보류 기록이 남아 있습니다. 복구 서비스 상태를 확인해 주세요.",
     "ledger": "원장 접근 실패 · 자동 정산이 지연됩니다. 외장 저장소 연결과 쓰기 상태를 확인해 주세요.",
     "hooks": "훅 설치 확인 필요 · 승인된 원장 설정과 일치하지 않습니다. 설치 및 신뢰 상태를 확인해 주세요.",
+    "compatibility": "Codex 호환성 확인 필요 · 앱 또는 실행 신호 점검이 실패했습니다. 로컬 감시 상태를 확인해 주세요.",
     "silent": "훅 실행 미확인 · 최근 대화 실행과 훅 신호가 일치하지 않습니다. Codex 훅 상태를 확인해 주세요.",
     "source": "원본 대조 필요 · 수집 누락 또는 원본 변경이 확인되어 해당 기록의 자동 처리를 보류했습니다.",
     "assignment": "업무 연결 확인 필요 · 귀속을 확인할 수 없는 실행이 남아 있습니다. 원래 업무를 확인해 주세요.",
@@ -46,7 +47,7 @@ NOTICES = {
     "replay": "기록 복구 · 훅에서 반영하지 못한 실행 기록을 원본에서 다시 수집했습니다.",
     "test": "설치 검증 · 독립 감시기에서 운영알림까지 전달을 확인합니다. 실제 장애가 아니며 조치는 필요 없습니다.",
 }
-for _key, _title in {"timer": "복구 타이머", "service": "복구 실행", "hooks": "훅 설치",
+for _key, _title in {"compatibility": "Codex 호환성 점검", "timer": "복구 타이머", "service": "복구 실행", "hooks": "훅 설치",
                     "ledger": "원장 연결", "silent": "훅 실행", "source": "원본 대조",
                     "assignment": "업무 연결", "backlog": "장기 대기", "watch": "독립 감시",
                     "slack": "Slack 전송"}.items():
@@ -427,6 +428,8 @@ def inspect_execution(store, state, *, handoff_failed=False):
     cutoff = state["since"]
     missing = unbound = False
     with store.connection() as db:
+        db.execute("BEGIN")
+        ambiguous = store.ambiguous_usage(db)
         for row in db.execute("""SELECT session,id,work_id,data FROM turns WHERE parent_session IS NULL
                 AND observed_at >= ? AND json_extract(data,'$.started_at') IS NOT NULL""",
                 (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)):
@@ -435,17 +438,17 @@ def inspect_execution(store, state, *, handoff_failed=False):
             if started < cutoff or time.time() - started < 180:
                 continue
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
-            # Native scheduled work can run for minutes without a UserPromptSubmit.
-            # Require a receipt for this exact turn. Completed runs still need Stop.
-            scheduled = (data.get("native_trigger") == "automation_heartbeat_scheduled"
-                         and not data.get("intake_at")
+            # Automatic starts have no submit. They still require their own usage and Stop.
+            kind = store.start_type(data)
+            automatic = (kind in ("heartbeat", "cron", "resume") and not data.get("issues")
+                         and (row["session"], row["id"]) not in ambiguous
                          and (data.get("status") == "interrupted"
                               or (data.get("status") == "running" and not data.get("ended_at"))
                               or (data.get("status") == "completed" and data.get("ended_at")))
                          and db.execute(
                              "SELECT 1 FROM receipts WHERE session=? AND turn_id=? LIMIT 1",
                              (row["session"], row["id"])).fetchone() is not None)
-            if not scheduled:
+            if not automatic:
                 missing |= not pulse.is_file() or pulse.stat().st_mtime < started - 45
             if data.get("ended_at"):
                 ended = dt.datetime.fromisoformat(data["ended_at"]).timestamp()
@@ -453,7 +456,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
                     stop = pulse.with_suffix(".stop")
                     missing |= not stop.is_file() or stop.stat().st_mtime < ended - 90
                 if time.time() - ended > 900:
-                    unbound |= not row["work_id"] and not scheduled
+                    unbound |= not row["work_id"] and not (automatic and kind in ("heartbeat", "cron"))
         dangling = db.execute("""SELECT 1 FROM outbox WHERE json_extract(data,'$.binding_released')=1
             AND json_extract(data,'$.cleanup_observed_at') >= ? LIMIT 1""",
             (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)).fetchone()
@@ -542,6 +545,13 @@ def inspect_ledger(state):
     except ERRORS:
         observe_problems(state, "source", ["inspection"])
     inspect_execution(store, state, handoff_failed=handoff_failed)
+    try:
+        import codex_compatibility
+        problems = codex_compatibility.check(module, snapshot, state, OWNER.parent, HOOKS)
+    except ERRORS:
+        problems = ["probe"]
+        state.setdefault("compatibility", {})["problems"] = problems
+    observe_problems(state, "compatibility", problems)
 
 def check_recovery(state):
     try:

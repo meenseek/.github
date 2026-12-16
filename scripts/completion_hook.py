@@ -427,6 +427,8 @@ def replay_source(store, job):
     restart = store.source_restart(session, job["turns"][0]) if job["turns"] else None
     boundary = None
     with store.connection() as db:
+        db.execute("BEGIN")
+        ambiguous = store.ambiguous_usage(db) if job["turns"] else set()
         for turn in job["turns"]:
             row = db.execute("""SELECT data, parent_session, EXISTS(
                     SELECT 1 FROM receipts WHERE session=? AND turn_id=?)
@@ -438,7 +440,8 @@ def replay_source(store, job):
             # evidence for this source retry only, never for a cleanup handoff.
             resumed = (turn == job["turns"][0] and restart and data.get("started_at") == restart[0]
                        and not data.get("native_trigger"))
-            if (row[1] is None and row[2] and (resumed or data.get("native_trigger") == "automation_heartbeat_scheduled")
+            if (row[1] is None and row[2] and (session, turn) not in ambiguous
+                    and (resumed or store.start_type(data) in ("heartbeat", "cron"))
                     and data.get("started_at") and data.get("ended_at")
                     and data.get("status") in {"completed", "interrupted"} and not data.get("intake_at")
                     and not data.get("work_binding") and not data.get("completion_scope")):

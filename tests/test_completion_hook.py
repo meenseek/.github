@@ -495,6 +495,18 @@ class HookTests(unittest.TestCase):
         self.assertEqual(store.pending(session)["unbound"][0]["turn"], "scheduled")
         self.notify.assert_called_with("recovered")
 
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_cron_retry_does_not_extend_to_resume_or_manual_delivery(self):
+        path, store = self.failed_source(turn="cron")
+        session = self.payload["session_id"]
+        store.sync(session, path)
+        for kind, intake in (("resume", None), ("cron", "manual"), ("cron", None)):
+            with store.connection(write=True) as db:
+                store._turn(db, session, "cron", updates={"start_kind": kind, "intake_at": intake})
+            h.recover_ledger()
+            self.assertEqual(bool(self.retries()), kind == "resume" or bool(intake))
+        self.assertEqual(store.pending(session)["unbound"][0]["turn"], "cron")
+
     def test_failed_submit_keeps_only_binding_coordinates(self):
         payload = dict(self.payload, hook_event_name="UserPromptSubmit", turn_id="restore-turn",
                        prompt="secret-1", transcript_path="/secret-2")
