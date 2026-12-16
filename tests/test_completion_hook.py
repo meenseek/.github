@@ -22,6 +22,82 @@ h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 
 
 class LedgerNotificationTests(unittest.TestCase):
+    def test_partial_session_does_not_hide_recurrence_in_another_session(self):
+        a, b = (h.c.sha(key) for key in (b"a", b"b"))
+        with mock.patch.object(h, "notify_ledger", return_value=True) as notify:
+            h.review_incidents(self.runtime, {a:a, b:b})
+            h.review_incidents(self.runtime, {}, incomplete={b})
+            self.assertEqual(json.loads((self.runtime / ".review").read_text()), {b:b})
+            h.review_incidents(self.runtime, {a:a}, incomplete={b})
+            self.assertEqual(notify.call_count, 2)
+            (self.runtime / ".review").write_text(json.dumps([b]))
+            h.review_incidents(self.runtime, {}, incomplete={b}, single_session=True)
+            h.review_incidents(self.runtime, {b:b})
+            self.assertEqual(notify.call_count, 2)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_busy_during_actual_catch_up_is_not_a_source_failure(self):
+        spec = importlib.util.spec_from_file_location("relay", SCRIPT.with_name("ledger_watchdog.py"))
+        relay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay)
+        module, store = h.measurement_store(self.runtime / "db")
+        store.source_roots = [self.runtime]
+        source = self.runtime / "session.jsonl"
+        line = lambda payload: json.dumps(dict(timestamp=module.stamp(), type="event_msg", payload=payload))+"\n"
+        source.write_text(json.dumps(dict(timestamp=module.stamp(), type="session_meta", payload={"id":"s"}))+"\n")
+        store.sync("s", source)
+        with source.open("a") as stream:
+            stream.write(line(dict(type="task_started",turn_id="turn")))
+        os.utime(source, (0,0))
+        busy = h.sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = h.sqlite3.SQLITE_BUSY
+        state = {"since":0}
+        with mock.patch.object(relay, "ROOT", self.runtime), mock.patch.object(relay, "queue") as notify, \
+                mock.patch.object(relay, "verify_hooks", return_value="ok"), \
+                mock.patch.object(relay, "observer", return_value=(module,store)), \
+                mock.patch.object(module, "WorkStore", return_value=store), \
+                mock.patch.dict("sys.modules", codex_compatibility=mock.Mock(check=mock.Mock(return_value=[]))):
+            with mock.patch.object(store, "sync", side_effect=busy):
+                relay.inspect_ledger(state)
+            self.assertIn("ledger_busy_since", state)
+            relay.inspect_ledger(state)
+            self.assertNotIn("ledger_busy_since", state)
+            notify.assert_not_called()
+
+    def test_lock_grace_survives_restarts_but_not_real_storage_errors(self):
+        spec = importlib.util.spec_from_file_location("relay", SCRIPT.with_name("ledger_watchdog.py"))
+        relay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay)
+        busy = h.sqlite3.OperationalError("busy")
+        busy.sqlite_errorcode = h.sqlite3.SQLITE_BUSY | 0x100
+        io_error = h.sqlite3.OperationalError("disk")
+        io_error.sqlite_errorcode = h.sqlite3.SQLITE_IOERR
+        state = {}
+        with mock.patch.object(relay, "queue") as notify, mock.patch.object(relay.time, "time") as clock, \
+                mock.patch.object(relay, "observer", side_effect=busy) as observer:
+            for at in [1, 20, 31, 60]:
+                clock.return_value = at
+                relay.inspect_ledger(state)
+                state = json.loads(json.dumps(state))
+                self.assertEqual(notify.call_count, int(at >= 31))
+            self.assertEqual(notify.call_args.args[1], "ledger")
+            observer.side_effect = None
+            observer.return_value = mock.MagicMock(), mock.MagicMock()
+            with mock.patch.object(relay, "verify_hooks", return_value="ok"), \
+                    mock.patch.object(relay, "finish_handoffs"), mock.patch.object(relay, "inspect_sources", return_value=False), \
+                    mock.patch.object(relay, "inspect_execution"), mock.patch.object(relay, "ROOT", self.runtime), \
+                    mock.patch.dict("sys.modules", codex_compatibility=mock.Mock(check=mock.Mock(return_value=[]))):
+                relay.inspect_ledger(state)
+            self.assertEqual(notify.call_args.args[1], "ledger-ok")
+            self.assertNotIn("ledger_busy_since", state)
+            observer.side_effect = busy
+            relay.inspect_ledger(state)
+            self.assertEqual(notify.call_count, 2)
+            observer.side_effect = io_error
+            relay.inspect_ledger(state)
+            self.assertEqual(notify.call_args.args[1], "ledger")
+            self.assertEqual(notify.call_count, 3)
+
     def test_new_retry_does_not_inherit_another_requests_overdue_alarm(self):
         spec = importlib.util.spec_from_file_location("relay", SCRIPT.with_name("ledger_watchdog.py"))
         relay = importlib.util.module_from_spec(spec)
@@ -54,7 +130,7 @@ class LedgerNotificationTests(unittest.TestCase):
         spec.loader.exec_module(relay)
         a, b = (h.c.sha(key) for key in (b"a", b"b"))
         with mock.patch.object(h, "wake_watchdog"), mock.patch.object(relay, "post", return_value=True) as send:
-            h.review_incidents(self.runtime, {a})
+            h.review_incidents(self.runtime, {a:a})
             send.return_value = False
             relay.deliver(folder)
             self.assertTrue((folder / "review.pending").exists())
@@ -63,7 +139,7 @@ class LedgerNotificationTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             os.utime(folder / "review.sent", (0, 0))
             for problems in ({a}, {a, b}, {b}, set(), {b}):
-                h.review_incidents(self.runtime, problems)
+                h.review_incidents(self.runtime, {key:key for key in problems})
                 relay.deliver(folder)
             self.assertEqual(send.call_count, 4)
             self.assertFalse((folder / "review.pending").exists())
@@ -377,6 +453,76 @@ class HookTests(unittest.TestCase):
             store._turn(db, session, "other", updates={"status":"completed"})
         h.recover_ledger()
         self.assertEqual(self.notify.call_count, 3)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_batch_limit_neither_opens_nor_reopens_an_attribution_alert(self):
+        path, store = self.failed_source(turn="unbound")
+        module, _ = h.measurement_store()
+        h.recover_ledger()
+        original = (self.root / "ledger-retry/.review").read_bytes()
+        event = json.dumps(dict(type="response_item", timestamp="2030-01-01T00:00:01Z",
+                                payload=dict(type="message",content="x"*500)))+"\n"
+        with path.open("a") as stream:
+            stream.write(event*3)
+        with mock.patch.object(module, "MAX_SCAN", len(event)+1):
+            h.recover_ledger()
+            self.assertEqual((self.root / "ledger-retry/.review").read_bytes(), original)
+            h.recover_ledger()
+        self.assertEqual(self.notify.call_args_list, [mock.call("review", transition=True)])
+        self.assertTrue(self.retries())
+        self.assertEqual(len(store.pending(self.payload["session_id"])["unbound"]), 1)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_busy_ledger_keeps_durable_retry_without_parallel_record_and_review(self):
+        path, store = self.failed_source()
+        (self.root / "ledger-watch").mkdir(exist_ok=True)
+        error = h.sqlite3.OperationalError("locked")
+        error.sqlite_errorcode = h.sqlite3.SQLITE_LOCKED
+        with mock.patch.object(h, "measurement_store", side_effect=error):
+            h.measurement_event(dict(self.payload, hook_event_name="Stop", turn_id="original",
+                                     transcript_path=str(path)))
+            h.recover_ledger()
+        with mock.patch.object(store, "sync", side_effect=error):
+            h.recover_ledger()
+        self.assertEqual(len(self.retries()), 1)
+        self.notify.assert_not_called()
+        h.recover_ledger()
+        self.notify.assert_called_once_with("recovered")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_manual_collection_needs_exact_ownership_receipts_and_separate_later_intake(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        h.defer_ledger(dict(self.payload, turn_id=None, transcript_path=str(path)), source=True)
+        store.sync(session, path)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "past", updates={"started_at":"2029-01-01T00:00:00Z",
+                         "ended_at":"2029-01-01T01:00:00Z","status":"completed"})
+            store._turn(db, session, "later", updates={"started_at":"2030-01-02T00:00:00Z",
+                         "intake_at":"2030-01-02T00:00:01Z","status":"running"})
+            db.execute("INSERT INTO receipts SELECT session,'later','rl',usage FROM receipts WHERE turn_id='original'")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            store._turn(db, session, "original", updates={"intake_at":"2030-01-01T00:00:01Z"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())  # No receipt for the older turn.
+        with store.connection(write=True) as db:
+            db.execute("INSERT INTO receipts SELECT session,'past','rp',usage FROM receipts WHERE turn_id='original'")
+            store._turn(db, session, "later", updates={"stop_at":"2030-01-02T00:01:00Z"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())  # A stopped request still needs its own owner.
+        with store.connection(write=True) as db:
+            store._turn(db, session, "later", updates={"stop_at":None})
+            db.execute("INSERT INTO receipts SELECT 'other',turn_id,response,usage FROM receipts WHERE turn_id='original'")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            db.execute("DELETE FROM receipts WHERE session='other'")
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual({item["turn"] for item in store.pending(session)["unbound"]}, {"past", "later"})
+        self.notify.assert_called_with("recovered")
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_session_restart_does_not_claim_history_or_hide_unresolved_work(self):

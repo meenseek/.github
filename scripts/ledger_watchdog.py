@@ -24,7 +24,9 @@ UNITS = HOME / ".config/systemd/user"
 TIMER = "codex-ledger-recovery.timer"
 SERVICE = "codex-ledger-recovery.service"
 HOOKS = HOME / ".codex/hooks.json"
-ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, sqlite3.Error, subprocess.SubprocessError)
+# SQLite exceptions must reach inspect_ledger even when a nested source or
+# handoff check encounters the lock after a successful write probe.
+ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, subprocess.SubprocessError)
 KST = dt.timezone(dt.timedelta(hours=9))
 # No diagnostic, path, transcript, work identifier or user text is a message input.
 NOTICES = {
@@ -506,11 +508,30 @@ def finish_one(store, task, proof):
         queue(WATCH, "recovered")
 
 
+def ledger_error(state, exc):
+    # A momentary writer conflict is not evidence of a detached volume.
+    if (isinstance(exc, sqlite3.OperationalError) and
+            (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+        now = time.time()
+        if now - state.setdefault("ledger_busy_since", now) < 30:
+            return
+    else:
+        state.pop("ledger_busy_since", None)
+    observe(state, "ledger", True)
+
+
 def inspect_ledger(state):
     try:
+        inspect_available_ledger(state)
+    except sqlite3.Error as exc:
+        ledger_error(state, exc)
+
+
+def inspect_available_ledger(state):
+    try:
         module, snapshot = observer()
-    except ERRORS:
-        observe(state, "ledger", True)
+    except ERRORS as exc:
+        ledger_error(state, exc)
         return
     try:
         hooks = verify_hooks(module, snapshot)
@@ -523,10 +544,9 @@ def inspect_ledger(state):
         store = module.WorkStore(module.DEFAULT_ROOT)
         with store.connection(write=True):
             pass
-    except ERRORS:
-        observe(state, "ledger", True)
+    except ERRORS as exc:
+        ledger_error(state, exc)
         return
-    observe(state, "ledger", False)
     # A busy completion lock leaves the handoff check unknown until the next tick.
     handoff_failed = None
     try:
@@ -552,6 +572,8 @@ def inspect_ledger(state):
         problems = ["probe"]
         state.setdefault("compatibility", {})["problems"] = problems
     observe_problems(state, "compatibility", problems)
+    state.pop("ledger_busy_since", None)
+    observe(state, "ledger", False)
 
 def check_recovery(state):
     try:

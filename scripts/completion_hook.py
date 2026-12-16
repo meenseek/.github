@@ -231,6 +231,11 @@ def unbound_intake(store, payload):
                 and not data.get("completion_scope") and not data.get("issues"))
 
 
+def retryable_lock(exc):
+    return (isinstance(exc, sqlite3.OperationalError)
+            and (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+
+
 def measurement_event(payload, explicit_root=None):
     try:
         bound = measurement_store(explicit_root)
@@ -247,11 +252,12 @@ def measurement_event(payload, explicit_root=None):
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         event = payload.get("hook_event_name")
+        queued = False
         if explicit_root is None and event in {"SessionStart", "UserPromptSubmit", "Stop"}:
-            defer_ledger(payload, source=True)
+            queued = defer_ledger(payload, source=True)
         # Only the installed observer reports end-of-turn failures to the desktop.
         if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
-            if explicit_root is None:
+            if explicit_root is None and not (queued and retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
                 notify_ledger("record")
             # SQLite extended result codes retain the primary code in the low byte.
             readonly = (getattr(exc, "errno", None) == errno.EROFS or
@@ -391,10 +397,15 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            return True
     except RETRY_ERRORS:
         # Keep the foreground failure visible even if the retry directory is unavailable.
         print('{"ledger_retry":"not_saved"}', file=sys.stderr)
         notify_ledger("review")
+
+
+class ReplayPending(ValueError):
+    """More source bytes are needed before this batch can be judged."""
 
 
 class UnverifiedTurn(ValueError):
@@ -419,23 +430,33 @@ def replay_source(store, job):
     # sync validates the allowed root, session header, source identity and append cursor.
     # A partial event or a batch boundary remains queued until the next activation.
     result = store.sync(session, path)
-    if (result["pending_bytes"] or result["through_byte"] < info.st_size
-            or set(result["issues"]) - {"started_at_installation_cutoff"}):
+    if set(result["issues"]) - {"started_at_installation_cutoff"}:
         raise ValueError("incomplete transcript replay")
+    if result["pending_bytes"] or result["through_byte"] < info.st_size:
+        raise ReplayPending()
     store.reconcile_attribution()
     exempt = set()
     restart = store.source_restart(session, job["turns"][0]) if job["turns"] else None
     boundary = None
+    explicit = []
     with store.connection() as db:
         db.execute("BEGIN")
         ambiguous = store.ambiguous_usage(db) if job["turns"] else set()
         for turn in job["turns"]:
             row = db.execute("""SELECT data, parent_session, EXISTS(
-                    SELECT 1 FROM receipts WHERE session=? AND turn_id=?)
+                    SELECT 1 FROM receipts WHERE session=? AND turn_id=?), work_id,
+                    EXISTS(SELECT 1 FROM work WHERE work.id=turns.work_id)
                 FROM turns WHERE session=? AND id=?""", (session, turn, session, turn)).fetchone()
             data = json.loads(row[0]) if row else {}
             if not row or data.get("issues") or not (data.get("started_at") or row[2]):
                 raise UnverifiedTurn(turn)
+            if (job.get("session_check") and row[1] is None and row[2] and row[4]
+                    and data.get("work_binding") == {"kind":"explicit","task_id":row[3]}
+                    and data.get("intake_at") and data.get("started_at") and data.get("ended_at")
+                    and data.get("status") == "completed" and (session, turn) not in ambiguous):
+                start, end = map(datetime.fromisoformat, (data["started_at"], data["ended_at"]))
+                if start.tzinfo and end.tzinfo and start <= end:
+                    explicit.append((start, end))
             # A completed scheduler run may have no user work item. This is
             # evidence for this source retry only, never for a cleanup handoff.
             resumed = (turn == job["turns"][0] and restart and data.get("started_at") == restart[0]
@@ -450,20 +471,40 @@ def replay_source(store, job):
                 exempt.add(turn)
                 if resumed and job.get("session_check"):
                     boundary = datetime.fromisoformat(restart[0])
+        # Only a fully observed, explicitly owned set of source targets establishes
+        # this interval. An unknown start, missing receipt or cleanup keeps the broad check.
+        manual = bool(explicit) and len(explicit) == len(job["turns"]) and not restart
+        if manual:
+            boundary = min(start for start, _ in explicit)
+            last = max(end for _, end in explicit)
         if boundary:
             # Keep prior history, including the exact interrupted cursor owner,
             # visible for attribution. This never completes or binds those turns.
-            for row in db.execute("""SELECT id,data FROM turns WHERE session=? AND work_id IS NULL
-                                     AND parent_session IS NULL""", (session,)):
+            for row in db.execute("""SELECT id,data,EXISTS(SELECT 1 FROM receipts r WHERE
+                                     r.session=turns.session AND r.turn_id=turns.id) AS receipt
+                                     FROM turns WHERE session=? AND work_id IS NULL AND parent_session IS NULL""",
+                                  (session,)):
                 data = json.loads(row["data"])
                 if (row["id"] in job["turns"] or data.get("issues") or data.get("work_binding")
                         or data.get("completion_scope") or not data.get("started_at")):
                     continue
                 started = datetime.fromisoformat(data["started_at"])
+                if manual:
+                    if (not row["receipt"] or (session, row["id"]) in ambiguous
+                            or data.get("child_inventory_conflict") or not started.tzinfo):
+                        continue
+                    if data.get("intake_at"):
+                        # A distinct, later prompt still being handled isn't a failed
+                        # assignment for the completed collection. Never bind it here.
+                        if (started > last and datetime.fromisoformat(data["intake_at"]) > last
+                                and data.get("status") == "running" and not data.get("ended_at")
+                                and not data.get("stop_at")):
+                            exempt.add(row["id"])
+                        continue
                 if (data.get("status") in {"completed", "interrupted"} and data.get("ended_at")
                         and started <= datetime.fromisoformat(data["ended_at"]) < boundary):
                     exempt.add(row["id"])
-                elif (row["id"] == restart[1] and started < boundary and data.get("child_inventory_conflict")
+                elif (restart and row["id"] == restart[1] and started < boundary and data.get("child_inventory_conflict")
                       and data.get("status") == "running" and not data.get("ended_at") and not data.get("intake_at")):
                     exempt.add(row["id"])
     return exempt, bool(boundary)
@@ -547,19 +588,23 @@ def retry_cleanup(observer, job):
                 raise ValueError("missing exact ledger proof")
 
 
-def review_incidents(directory, blocked):
+def review_incidents(directory, blocked, *, incomplete=(), single_session=False):
     """Called under the retry lock, after validating the entire snapshot."""
     marker = directory / ".review"
+    previous = c.raw_file(marker) if marker.exists() else None
+    old = c.decode(previous) if previous else {}
+    if isinstance(old, list):
+        # An old flat list can be attributed to a single pending session only.
+        old = dict.fromkeys(old, next(iter(incomplete)) if single_session and incomplete else None)
+    blocked = {key: owner for key, owner in old.items() if owner in incomplete} | blocked
     if not blocked:
         marker.unlink(missing_ok=True)
         return
-    previous = c.raw_file(marker) if marker.exists() else None
-    old = set(c.decode(previous)) if previous else set()
-    if blocked == old:
+    if blocked == old and previous and not previous.startswith(b"["):
         return
-    if blocked - old and not notify_ledger("review", transition=True):
+    if blocked.keys() - old.keys() and not notify_ledger("review", transition=True):
         return  # Keep trying until the relay owns the pending notice.
-    replace(marker, sorted(blocked), c.sha(previous) if previous else None)
+    replace(marker, blocked, c.sha(previous) if previous else None)
 
 
 def recover_ledger():
@@ -581,10 +626,11 @@ def recover_ledger():
             sys.path[:] = previous
         with store.connection(write=True):
             pass
-    except RETRY_ERRORS:
-        notify_ledger("record")
+    except RETRY_ERRORS as exc:
+        if not (retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
+            notify_ledger("record")
         return
-    completed, blocked, batches, snapshot = [], set(), {}, {}
+    completed, blocked, batches, snapshot = [], {}, {}, {}
     for name in jobs:
         try:
             raw = c.raw_file(name)
@@ -592,8 +638,11 @@ def recover_ledger():
             job = c.decode(raw)
             batches.setdefault(c.text(job["session"]), []).append((name, raw, job))
         except RETRY_ERRORS:
-            blocked.add(c.sha(name.name.encode()))
+            key = c.sha(name.name.encode())
+            blocked[key] = key
+    incomplete = set()
     for session, batch in batches.items():
+        owner = c.sha(session.encode())
         try:
             exempt = set()
             restart = False
@@ -613,20 +662,24 @@ def recover_ledger():
             unresolved = {row["turn"] for row in store.pending(session)["unbound"]
                           if (broad and not (restart and row["turn"] in exempt)) or row["turn"] in targets}
             if unresolved:
-                blocked.update(c.sha(c.canonical([session, "attribution", turn])) for turn in unresolved)
+                for turn in unresolved:
+                    blocked[c.sha(c.canonical([session, "attribution", turn]))] = owner
             else:
                 completed.extend(batch)
         except RETRY_ERRORS as exc:
+            if isinstance(exc, ReplayPending) or (retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
+                incomplete.add(owner)
+                continue
             # Fingerprint the failing request only. Other retries may join or leave the batch.
             turns = [exc.turn] if isinstance(exc, UnverifiedTurn) else job.get("turns") or [None]
             for turn in turns:
                 key = [session, job.get("scope"), turn, type(exc).__name__, str(exc)]
-                blocked.add(c.sha(c.canonical(key)))
+                blocked[c.sha(c.canonical(key))] = owner
     with locked(directory):
         pending = set(directory.glob("*.json"))
         if pending != set(jobs) or any(c.raw_file(name) != raw for name, raw in snapshot.items()):
             return  # A newer trigger arrived while processing this snapshot.
-        review_incidents(directory, blocked)
+        review_incidents(directory, blocked, incomplete=incomplete, single_session=len(batches) == 1)
         current = [name for name, _, _ in completed]
         if current and notify_ledger("recovered"):
             for name in current:
