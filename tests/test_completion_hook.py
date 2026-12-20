@@ -488,7 +488,11 @@ class HookTests(unittest.TestCase):
                 ("token_usage_record", receipt), ("event_msg", dict(type="task_complete", turn_id=turn))]
         path.write_text("".join(json.dumps(dict(type=k, timestamp="2030-01-01T00:00:01Z", payload=p)) + "\n"
                                 for k, p in rows))
-        with mock.patch.object(h, "measurement_store", side_effect=OSError(errno.EROFS, "private error")):
+        clock = h.datetime
+        with mock.patch.object(h, "measurement_store", side_effect=OSError(errno.EROFS, "private error")), \
+                mock.patch.object(h, "observation_module") as observer, mock.patch.object(h, "datetime") as now:
+            observer.return_value.desktop_runtime.return_value = [1, 2, 3, 4]
+            now.now.return_value = clock.fromisoformat("2030-01-01T00:00:01+00:00")
             for event in ("UserPromptSubmit", "Stop"):
                 h.measurement_event(dict(self.payload, turn_id=turn, transcript_path=str(path),
                                          hook_event_name=event, prompt="private prompt"))
@@ -513,8 +517,30 @@ class HookTests(unittest.TestCase):
         with store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT offset FROM sources").fetchone()[0], path.stat().st_size)
+            data = json.loads(db.execute("SELECT data FROM turns WHERE id='original'").fetchone()[0])
+            self.assertEqual(data["stop_at"], "2030-01-01T00:00:01+00:00")
+            self.assertEqual(data["stop_runtime"], [1, 2, 3, 4])
         self.assertFalse(self.retries())
         self.assertEqual(self.notify.call_args_list.count(mock.call("recovered")), 1)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_stop_retry_retains_turn_identity_across_other_retries(self):
+        path, store = self.failed_source()
+        ticket, = self.retries()
+        original = json.loads(ticket.read_bytes())["stops"]
+        h.defer_ledger(dict(self.payload, turn_id=None, transcript_path=str(path)), source=True)
+        job = json.loads(ticket.read_bytes())
+        self.assertEqual(job["stops"], original)
+        for invalid in ([], {"original":None}, {"original":dict(stop_at=None, stop_runtime=None)}):
+            with self.assertRaises(ValueError):
+                h.replay_source(store, dict(job, stops=invalid))
+        job["stops"]["other"] = original["original"]
+        with self.assertRaisesRegex(ValueError, "Unbound stop"):
+            h.replay_source(store, job)
+        with store.connection() as db:
+            self.assertNotIn("stop_at", json.loads(db.execute("SELECT data FROM turns WHERE id='original'").fetchone()[0]))
+        h.recover_ledger()
+        self.assertFalse(self.retries())
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_recovery_only_checks_requested_turn_and_preserves_unrelated_history(self):

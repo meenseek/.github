@@ -495,7 +495,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
             if reason and (row["session"], row["id"]) not in ambiguous:
                 terminal[reason] += 1
                 continue
-            automatic = (kind in ("heartbeat", "cron", "resume", "app_thread") and not data.get("issues")
+            automatic = (kind in ("heartbeat", "cron", "resume", "app_thread", "goal") and not data.get("issues")
                          and (row["session"], row["id"]) not in ambiguous
                          and (data.get("status") == "interrupted"
                               or (data.get("status") == "running" and not data.get("ended_at"))

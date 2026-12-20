@@ -2,7 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import errno
 import fcntl
 import importlib.util
@@ -77,6 +77,16 @@ def measurement_store(explicit_root=None):
     operations = Path(__file__).resolve().parents[2] / "operations"
     if explicit_root is None and not c.has_observation_binding(operations):
         return None
+    module = observation_module()
+    if explicit_root is not None:
+        return module, module.WorkStore(explicit_root)
+    store = module.configured_store()
+    return (module, store) if store is not None else None
+
+
+def observation_module():
+    # Importing the observer must remain possible when opening its database fails.
+    operations = Path(__file__).resolve().parents[2] / "operations"
     source = operations / "llm_work.py"
     spec = importlib.util.spec_from_file_location("operations_llm_work", source)
     module = importlib.util.module_from_spec(spec)
@@ -86,10 +96,7 @@ def measurement_store(explicit_root=None):
         spec.loader.exec_module(module)
     finally:
         sys.path[:] = previous
-    if explicit_root is not None:
-        return module, module.WorkStore(explicit_root)
-    store = module.configured_store()
-    return (module, store) if store is not None else None
+    return module
 
 
 LEDGER_ALERTS = {
@@ -264,7 +271,8 @@ def record_event(payload, explicit_root):
     if not bound:
         return {}
     module, store = bound
-    store.reconcile_cleanup()
+    if payload.get("hook_event_name") not in {"SessionStart", "Stop", "SessionEnd"}:
+        store.reconcile_cleanup()
     measured = module.consume_hook(payload, store)
     if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
         # Private observation, consumed here before constructing host output.
@@ -277,6 +285,7 @@ def record_event(payload, explicit_root):
 def measurement_event(payload, explicit_root=None):
     event = payload.get("hook_event_name")
     started = time.monotonic()
+    received = datetime.now(timezone.utc).isoformat()
     try:
         try:
             return record_event(payload, explicit_root)
@@ -292,7 +301,14 @@ def measurement_event(payload, explicit_root=None):
         report = event in {"UserPromptSubmit", "Stop"}
         if explicit_root is None and event in {"SessionStart", "UserPromptSubmit", "Stop"}:
             quiet = retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()
-            defer_ledger(payload, source=True, warning="record" if report and not quiet else None)
+            stop = None
+            if event == "Stop" and payload.get("turn_id"):
+                try:
+                    runtime = observation_module().desktop_runtime()
+                except RETRY_ERRORS:
+                    runtime = None
+                stop = {"stop_at":received, "stop_runtime":runtime}
+            defer_ledger(payload, source=True, stop=stop, warning="record" if report and not quiet else None)
         # Only the installed observer reports end-of-turn failures to the desktop.
         if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
             # SQLite extended result codes retain the primary code in the low byte.
@@ -399,7 +415,7 @@ def replace(filename, value, expected):
 RETRY_ERRORS = (c.CompletionError, OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error)
 
 
-def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None, unmeasured=False):
+def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None, unmeasured=False, stop=None):
     """Store retry coordinates only. Never stage user text, API arguments or ledger rows."""
     try:
         session = c.text(state["session_id"])
@@ -407,6 +423,8 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
         if source:
             path = state.get("transcript_path")
             job = {"session": session, "source": path, "turns": [state["turn_id"]] if state.get("turn_id") else []}
+            if stop is not None:
+                job["stops"] = {c.text(state["turn_id"]):stop}
             if path and Path(path).is_file():
                 info = Path(path).lstat()
                 job["file"] = [info.st_dev, info.st_ino, info.st_size]
@@ -452,6 +470,17 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                         raise ValueError("source replaced or truncated during outage")
                     job.setdefault("file", old["file"])
                 job["turns"] = list(dict.fromkeys(old["turns"] + job["turns"]))
+                if "stops" in old:
+                    if (not isinstance(old["stops"], dict) or not old["stops"]
+                            or set(old["stops"]) - set(old["turns"])):
+                        raise ValueError("Invalid previous stop observations")
+                    stops = job.setdefault("stops", {})
+                    for turn, receipt in old["stops"].items():
+                        if (not isinstance(receipt, dict) or set(receipt) != {"stop_at", "stop_runtime"}
+                                or not isinstance(receipt["stop_at"], str)):
+                            raise ValueError("Invalid previous stop receipt")
+                        if turn not in stops or receipt.get("stop_runtime") is not None:
+                            stops[turn] = receipt
             job["generation"] = os.urandom(16).hex()
             replace(name, job, c.sha(previous) if previous else None)
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -498,6 +527,10 @@ def replay_source(store, job):
         raise ValueError("incomplete transcript replay")
     if result["pending_bytes"] or result["through_byte"] < info.st_size:
         raise ReplayPending()
+    if "stops" in job:
+        if not isinstance(job["stops"], dict) or not job["stops"] or set(job["stops"]) - set(job["turns"]):
+            raise ValueError("Unbound stop evidence")
+        store.replay_stops(session, job["stops"])
     store.reconcile_attribution()
     exempt = set()
     restart = store.source_restart(session, job["turns"][0]) if job["turns"] else None

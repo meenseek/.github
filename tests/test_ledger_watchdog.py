@@ -508,6 +508,8 @@ class LedgerTests(unittest.TestCase):
         for kind, intake, issues, expected in (
                 ("cron", None, [], set()), ("resume", None, [], {"assignment"}),
                 ("app_thread", None, [], {"assignment"}),
+                ("goal", None, [], {"assignment"}),
+                ("goal", "manual", [], {"silent", "assignment"}),
                 ("app_thread", "manual", [], {"silent", "assignment"}),
                 ("app_thread", None, ["receipt_gap_or_reset"], {"silent", "assignment"}),
                 ("unknown", None, [], {"silent", "assignment"}),
