@@ -56,6 +56,44 @@ class WatchdogTests(unittest.TestCase):
         self.post.assert_called_once()
         self.assertNotIn("private", self.post.call_args.args[0])
         self.assertIn("원장 접근 실패", self.post.call_args.args[0])
+        health = json.loads((self.root / "health.json").read_bytes())
+        self.assertEqual(health["last_ledger_error"]["type"], "ImportError")
+        self.assertNotIn("private", json.dumps(health))
+
+    def test_ledger_diagnostic_is_local_and_survives_recovery(self):
+        module, store = mock.Mock(), mock.MagicMock()
+        module.WorkStore.return_value = store
+        probe = mock.Mock(return_value=[])
+        error = v.sqlite3.OperationalError("private")
+        error.sqlite_errorcode = v.sqlite3.SQLITE_IOERR_READ
+        error.sqlite_errorname = "private"
+        with (mock.patch.object(v, "observer", return_value=(module, store)) as opening,
+              mock.patch.object(v, "verify_hooks", return_value="ok") as hooks,
+              mock.patch.object(v, "finish_handoffs", return_value=False) as handoff,
+              mock.patch.object(v, "inspect_sources", return_value=False) as sources,
+              mock.patch.object(v, "inspect_execution") as execution,
+              mock.patch.dict("sys.modules", codex_compatibility=mock.Mock(check=probe)),
+              mock.patch.object(v.time, "time", return_value=123)):
+            for stage, step in (("observer", opening), ("hooks", hooks), ("write", store.connection),
+                                ("handoff", handoff), ("sources", sources), ("execution", execution),
+                                ("compatibility", probe)):
+                with self.subTest(stage=stage):
+                    state = {}
+                    step.side_effect = error
+                    v.inspect_ledger(state)
+                    step.side_effect = None
+                    self.assertIn("ledger", state["incidents"])
+                    state = json.loads(json.dumps(state))
+                    v.inspect_ledger(state)
+                    self.assertNotIn("ledger", state["incidents"])
+                    self.assertEqual(state["last_ledger_error"], dict(
+                        at=123, stage=stage, type="OperationalError", sqlite_errorcode=v.sqlite3.SQLITE_IOERR_READ))
+                    self.assertNotIn("private", json.dumps(state))
+            opening.side_effect = PermissionError(13, "private", "private")
+            v.inspect_ledger(state)
+            self.assertEqual(state["last_ledger_error"], dict(at=123, stage="observer", type="PermissionError", errno=13))
+            v.deliver(self.root)
+            self.assertNotIn("private", self.post.call_args.args[0])
 
     def test_repeated_notifications_do_not_wake_retry_loop(self):
         self.assertTrue(v.queue(self.root, "review"))
@@ -113,6 +151,44 @@ class WatchdogTests(unittest.TestCase):
                 message = self.post.call_args.args[0]
                 self.assertIn(v.NOTICES["record"], message)
                 self.assertNotIn(v.NOTICES["recovered"], message)
+
+    def test_reopened_incident_cancels_its_own_undelivered_all_clear(self):
+        for code in ("source", "compatibility", "backlog", "assignment"):
+            with self.subTest(code=code):
+                state = {}
+                self.post.side_effect = [True, False, True]
+                v.observe_problems(state, code, ["first"])
+                v.deliver(self.root)
+                v.observe_problems(state, code, [])
+                v.deliver(self.root)
+                self.assertTrue((self.root / (code + "-ok.pending")).exists())
+                v.queue(self.root, "timer-ok")
+                v.observe_problems(state, code, ["new"])
+                v.deliver(self.root)
+                message = self.post.call_args.args[0]
+                self.assertIn(v.NOTICES[code], message)
+                self.assertIn(v.NOTICES["timer-ok"], message)
+                self.assertNotIn(v.NOTICES[code + "-ok"], message)
+
+    def test_parent_grace_holds_failed_all_clear_until_rechecked(self):
+        state = {}
+        self.post.side_effect = [True, False, True]
+        v.observe_problems(state, "source", ["first"])
+        v.deliver(self.root)
+        v.observe_problems(state, "source", [])
+        v.deliver(self.root)
+        self.assertTrue((self.root / "source-ok.pending").exists())
+        state.update(source_causes={"child": v.PARENT_PENDING}, nested_pending_since={"child": time.time()})
+        v.observe_problems(state, "source", ["child"])
+        v.deliver(self.root)
+        self.assertEqual(self.post.call_count, 2)
+        state = json.loads(json.dumps(state))
+        state.update(source_causes={}, nested_pending_since={})
+        v.observe_problems(state, "source", [])
+        v.deliver(self.root)
+        self.assertEqual(self.post.call_count, 3)
+        self.assertIn(v.NOTICES["source-ok"], self.post.call_args.args[0])
+        self.assertFalse(list(self.root.glob("*.pending")))
 
     def test_unchanged_execution_alerts_are_not_resent_after_restarts(self):
         start = 1_800_000_000
@@ -258,6 +334,93 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
         self.assertFalse((self.root / "replay.pending").exists())
 
+    def source_checks(self):
+        failures = {}
+        def sync(store, session, path, **kwargs):
+            if session in failures:
+                raise failures[session]
+            return True
+
+        self.enterContext(mock.patch.object(v, "catch_up", side_effect=sync))
+        queued = self.enterContext(mock.patch.object(v, "queue"))
+        for session in ("u", "v"):
+            path = self.path.with_name(f"rollout-test-{session}.jsonl")
+            path.write_text(self.path.read_text().replace('"s"', f'"{session}"'))
+            os.utime(path, (time.time() - 200,) * 2)
+
+        def check(**errors):
+            failures.clear()
+            failures.update(errors)
+            self.state = json.loads(json.dumps(self.state))
+            v.inspect_sources(self.module, self.store, self.state)
+            v.observe_problems(self.state, "source", self.state["problems"])
+            self.assertNotIn("private", json.dumps(self.state))
+            return [call.args[1] for call in queued.call_args_list]
+        return check
+
+    def test_nested_failure_groups_only_matching_causes_and_keeps_path_checks(self):
+        check = self.source_checks()
+        mismatch = self.module.NestedReceiptError("private")
+        other = ValueError("private")
+        self.assertEqual(check(s=mismatch), ["source"])
+        first = self.state["problems"][0]
+        self.assertEqual(check(s=mismatch, u=mismatch), ["source"])
+        self.assertEqual(len(self.state["problems"]), 2)
+        self.assertEqual(check(u=mismatch), ["source"])
+        self.assertNotIn(first, self.state["problems"])
+        self.assertEqual(check(u=mismatch, v=other), ["source"] * 2)
+        self.assertEqual(check(s=other, u=mismatch, v=other), ["source"] * 3)
+        self.assertEqual(check(s=other, u=other, v=other), ["source"] * 4)
+        self.assertEqual(check(s=mismatch), ["source"] * 5)
+        self.assertEqual(check(), ["source"] * 5 + ["source-ok"])
+        self.assertEqual(check(u=mismatch), ["source"] * 5 + ["source-ok", "source"])
+
+    def test_pending_parent_waits_for_recheck_without_clearing_an_open_incident(self):
+        check = self.source_checks()
+        pending = self.module.NestedParentPending("private")
+        mismatch = self.module.NestedReceiptError("private")
+        start = time.time()
+        with mock.patch.object(v.time, "time", return_value=start) as now:
+            self.assertEqual(check(s=pending), [])
+            self.assertEqual(check(), [])
+            self.assertEqual(check(s=mismatch, u=pending), ["source"])
+            now.return_value += 179
+            self.assertEqual(check(u=pending), ["source"])
+            now.return_value += 1
+            self.assertEqual(check(u=pending), ["source"] * 2)
+            self.assertEqual(check(u=pending, v=pending), ["source"] * 2)
+            now.return_value += 180
+            self.assertEqual(check(u=pending, v=pending), ["source"] * 2)
+            self.assertEqual(len(self.state["problems"]), 2)
+            self.assertEqual(check(v=mismatch), ["source"] * 3)
+            self.assertEqual(check(), ["source"] * 3 + ["source-ok"])
+
+    def test_existing_path_alert_is_not_resent_when_first_diagnosed(self):
+        check = self.source_checks()
+        key = v.hashlib.sha256(("append" + str(self.path)).encode()).hexdigest()
+        self.state.update(incidents={"source": 123}, problems=[key], source_notified=[key])
+        mismatch = self.module.NestedReceiptError("private")
+        self.assertEqual(check(s=mismatch, u=mismatch), [])
+        self.assertEqual(check(u=mismatch), [])
+        self.assertEqual(check(), ["source-ok"])
+
+    def test_pending_source_lost_before_registration_stays_open_until_verified(self):
+        check = self.source_checks()
+        pending = self.module.NestedParentPending("private")
+        with mock.patch.object(v.time, "time", return_value=time.time()) as now:
+            self.assertEqual(check(s=pending), [])
+            parked = self.path.rename(self.root / "parked")
+            now.return_value += 180
+            self.assertEqual(check(), ["source"])
+            self.assertEqual(len(self.state["problems"]), 1)
+            self.assertEqual(check(u=pending), ["source"])
+            parked.rename(self.path)
+            self.assertEqual(check(u=pending), ["source"])
+            now.return_value += 180
+            self.assertEqual(check(u=pending), ["source"])
+            self.assertEqual(check(), ["source", "source-ok"])
+            self.assertFalse(self.state["nested_pending_since"])
+
     def test_unresolved_gap_survives_visit_to_an_unrelated_healthy_source(self):
         v.catch_up(self.store, "s", self.path)
         other = self.path.with_name("rollout-test-u.jsonl")
@@ -276,15 +439,18 @@ class LedgerTests(unittest.TestCase):
         parent = "p"
         meta = dict(type="session_meta", timestamp="2030-01-01T00:00:00Z",
                     payload=dict(id="s", parent_thread_id=parent))
-        prefix = (json.dumps(meta) + "\n").encode()
+        start = dict(type="event_msg", timestamp="2030-01-01T00:00:01Z", payload=dict(
+            type="task_started", turn_id="child", turn_attribution=dict(turn_id="child", parent_turn_id="prior")))
+        prefix = "".join(json.dumps(row) + "\n" for row in (meta, start)).encode()
         self.path.write_bytes(prefix + b"\0" * 17)
-        self.store.sync("s", self.path, parent_session=parent, parent_turn="prior")
+        self.store.sync("s", self.path, parent_session=parent)
         def inspect():
             return v.inspect_sources(self.module, self.store, self.state)
         self.assertFalse(inspect())
         self.assertEqual(self.state["reviewable"]["source"], [])
         os.utime(self.path, (time.time()-200,) * 2)
         self.assertTrue(inspect())
+        self.assertEqual(len(self.state["reviewable"]["source"]), 1)
         self.state["reviewed"]["source"] = self.state["reviewable"]["source"]
         self.assertFalse(inspect())
         self.assertEqual(self.path.read_bytes(), prefix + b"\0" * 17)
@@ -594,6 +760,10 @@ class LedgerTests(unittest.TestCase):
         path.write_bytes(b"still retained")
         proof = dict(task_id="task", complete=True, scope_sha256="a"*64, session_id="s",
                      binding_path=str(path), measurement_turns=["t"])
+        with self.assertRaises(self.module.RepairIncomplete):
+            self.store.remember_cleanup("task", proof)
+        self.assertFalse(self.store.report()["pending_cleanup"])
+        path.write_text(json.dumps({"task_id": "task"}))
         self.store.remember_cleanup("task", proof)
         v.finish_handoffs(self.store)
         self.assertTrue(self.store.report()["pending_cleanup"])

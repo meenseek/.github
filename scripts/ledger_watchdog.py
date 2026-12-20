@@ -25,9 +25,10 @@ UNITS = HOME / ".config/systemd/user"
 TIMER = "codex-ledger-recovery.timer"
 SERVICE = "codex-ledger-recovery.service"
 HOOKS = HOME / ".codex/hooks.json"
-# SQLite exceptions must reach inspect_ledger even when a nested source or
-# handoff check encounters the lock after a successful write probe.
+# SQLite failures must reach the enclosing ledger stage, even after a
+# successful write probe. Do not treat a busy ledger as a bad source.
 ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, subprocess.SubprocessError)
+PARENT_PENDING = "nested_parent_pending"
 KST = dt.timezone(dt.timedelta(hours=9))
 # No diagnostic, path, transcript, work identifier or user text is a message input.
 NOTICES = {
@@ -97,10 +98,11 @@ def queue(folder, code, *, transition=False):
     with delivery_lock(folder) as fd:
         last = folder / (code + ".sent")
         retry_warning = code in {"record", "hold", "review", "pending"}
-        recovery = folder / "recovered.pending"
+        recovery_code = "recovered" if retry_warning else code + "-ok"
+        recovery = folder / (recovery_code + ".pending")
         # While offline another failure can supersede both the queued warning
         # and its recovery. Never deliver a stale all-clear for an open batch.
-        reopened = retry_warning and recovery.exists()
+        reopened = recovery_code in NOTICES and recovery.exists()
         if (not transition and not reopened and (retry_warning or code == "replay")
                 and last.exists() and 0 <= time.time() - last.stat().st_mtime < 300):
             return None
@@ -246,6 +248,23 @@ def observe_problems(state, code, keys):
     """A shrinking backlog is progress. Only new problems need a new alert."""
     incidents = state.setdefault("incidents", {})
     field = code + "_notified"
+    if code == "source":
+        causes = state.get("source_causes", {})
+        keys = {causes.get(key) or key for key in keys}
+        waiting = state.get("nested_pending_since", {})
+        if waiting and PARENT_PENDING not in state.get(field, []) and time.time() - min(waiting.values()) < 180:
+            keys.discard(PARENT_PENDING)
+        if not keys and waiting:
+            # A pending parent is neither a confirmed failure nor an all-clear.
+            # Keep an unacknowledged recovery due until the last check succeeds.
+            with delivery_lock(WATCH) as fd:
+                recovery = WATCH / "source-ok.pending"
+                if recovery.exists():
+                    incidents.setdefault(code, time.time())
+                    recovery.unlink()
+                    os.fsync(fd)
+            state[field] = []
+            return
     if not keys:
         state.pop(field, None)
         observe(state, code, False)
@@ -259,9 +278,11 @@ def observe_problems(state, code, keys):
 def observer():
     # Import independently of the application process and leave a detached mount untouched.
     sys.path.insert(0, str(OPS))
-    spec = importlib.util.spec_from_file_location("installed_observer", OPS / "llm_work.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    import ledger_runtime
+    runtime = ledger_runtime.activate()
+    if runtime is None:
+        raise ValueError("Missing reviewed installation")
+    import llm_work as module
     store = module.WorkStore(module.DEFAULT_ROOT, read_only=True)
     return module, store
 
@@ -280,7 +301,10 @@ def verify_hooks(module, store):
         original = HOOKS.read_bytes()
         with store.checked_location():
             marker = json.loads((store.root / "enabled.json").read_bytes())
-        proposal, subject = module.installation_subject(original)
+        if "owned_hooks_sha256" in marker:
+            proposal, subject = module.restore_missing_hooks(original, store)
+        else:
+            proposal, subject = module.installation_subject(original)
         new = (module.canonical(proposal) + "\n").encode()
         if (subject["subject_sha256"] != marker["installation_subject"] or new == original
                 or module.sha(new) != marker["hooks_sha256"]):
@@ -369,11 +393,31 @@ def inspect_sources(module, store, state):
     # A successful visit to B must not resolve A. Keep only opaque identifiers
     # for outstanding errors, independently for append and receipt checks.
     problems = set(state.get("problems", []))
+    causes = dict(state.get("source_causes", {}))
+    waiting = dict(state.get("nested_pending_since", {}))
+    notified = set(state.get("source_notified", []))
     tails = set()
 
-    def mark(path, kind, failed):
+    def mark(path, kind, failed, error=None):
         key = hashlib.sha256((kind + str(path)).encode()).hexdigest()
-        (problems.add if failed else problems.discard)(key)
+        cause = None
+        if error is not None and isinstance(error, module.NestedParentPending):
+            waiting.setdefault(key, now)
+            cause = PARENT_PENDING
+        else:
+            waiting.pop(key, None)
+            if error is not None and isinstance(error, module.NestedReceiptError):
+                cause = "nested_receipt"
+        if failed:
+            # Only an already notified, never classified path can transfer its
+            # notice. A confirmed change of cause still opens a new incident.
+            if cause and key not in causes and key in notified:
+                notified.add(cause)
+            problems.add(key)
+            causes[key] = cause
+        else:
+            problems.discard(key)
+            causes.pop(key, None)
 
     for row in rows:
         path = Path(row["path"])
@@ -435,8 +479,8 @@ def inspect_sources(module, store, state):
                     current = db.execute("SELECT offset FROM sources WHERE session=?", (session,)).fetchone()
                 if not current or current[0] <= offset:
                     mark(path, "append", True)
-        except ERRORS:
-            mark(path, "append", True)
+        except ERRORS as exc:
+            mark(path, "append", True, exc)
     audits = []
     if quiet:
         index = state.get("audit", 0) % len(quiet)
@@ -462,10 +506,14 @@ def inspect_sources(module, store, state):
                 if not gap:
                     queue(WATCH, "replay")
             mark(path, "audit", gap)
-        except ERRORS:
-            mark(path, "audit", True)
+        except ERRORS as exc:
+            mark(path, "audit", True, exc)
     retain_reviews(state, "source", tails)
     state["problems"] = sorted(problems)
+    state["source_causes"] = causes
+    state["nested_pending_since"] = waiting
+    if notified:
+        state["source_notified"] = sorted(notified)
     # Ordinary tail growth between intake and Stop is normal, even on long turns.
     if batch:
         store.reconcile_attribution()
@@ -593,11 +641,25 @@ def finish_one(store, task, proof):
                                 "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
 
 
-def ledger_error(state, exc):
+def ledger_error(state, stage, exc):
+    # Neither the exception text nor names supplied by an imported observer
+    # are safe to persist. Keep one local diagnostic, including after recovery.
+    known = (*ERRORS, FileNotFoundError, PermissionError, ModuleNotFoundError,
+             sqlite3.Error, sqlite3.DatabaseError, sqlite3.OperationalError,
+             sqlite3.IntegrityError, sqlite3.ProgrammingError, sqlite3.InterfaceError,
+             sqlite3.InternalError, sqlite3.DataError, sqlite3.NotSupportedError)
+    kind = next(cls.__name__ for cls in type(exc).__mro__ if cls in known)
+    now = time.time()
+    detail = {"at": now, "stage": stage, "type": kind}
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(exc, sqlite3.Error) and type(code) is int:
+        detail["sqlite_errorcode"] = code
+    if isinstance(exc, OSError) and type(exc.errno) is int:
+        detail["errno"] = exc.errno
+    state["last_ledger_error"] = detail
     # A momentary writer conflict is not evidence of a detached volume.
-    if (isinstance(exc, sqlite3.OperationalError) and
-            (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
-        now = time.time()
+    if (isinstance(exc, sqlite3.OperationalError) and type(code) is int
+            and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
         if now - state.setdefault("ledger_busy_since", now) < 30:
             return
     else:
@@ -607,19 +669,13 @@ def ledger_error(state, exc):
 
 def inspect_ledger(state):
     try:
-        inspect_available_ledger(state)
-    except sqlite3.Error as exc:
-        ledger_error(state, exc)
-
-
-def inspect_available_ledger(state):
-    try:
         module, snapshot = observer()
-    except ERRORS as exc:
-        ledger_error(state, exc)
-        return
+    except (*ERRORS, sqlite3.Error) as exc:
+        return ledger_error(state, "observer", exc)
     try:
         hooks = verify_hooks(module, snapshot)
+    except sqlite3.Error as exc:
+        return ledger_error(state, "hooks", exc)
     except ERRORS:
         hooks = "blocked"
     observe(state, "hooks", hooks == "blocked", repaired=hooks == "repaired")
@@ -629,9 +685,8 @@ def inspect_available_ledger(state):
         store = module.WorkStore(module.DEFAULT_ROOT)
         with store.connection(write=True):
             pass
-    except ERRORS as exc:
-        ledger_error(state, exc)
-        return
+    except (*ERRORS, sqlite3.Error) as exc:
+        return ledger_error(state, "write", exc)
     # A busy completion lock leaves the handoff check unknown until the next tick.
     handoff_failed = None
     try:
@@ -642,17 +697,26 @@ def inspect_available_ledger(state):
                 pass
             else:
                 handoff_failed = finish_handoffs(store)
+    except sqlite3.Error as exc:
+        return ledger_error(state, "handoff", exc)
     except ERRORS:
         handoff_failed = True
     try:
         failed = inspect_sources(module, store, state)
         observe_problems(state, "source", state["problems"] if failed else [])
+    except sqlite3.Error as exc:
+        return ledger_error(state, "sources", exc)
     except ERRORS:
-        observe_problems(state, "source", ["inspection"])
-    inspect_execution(store, state, handoff_failed=handoff_failed)
+        observe_problems(state, "source", [*state.get("source_notified", []), "inspection"])
+    try:
+        inspect_execution(store, state, handoff_failed=handoff_failed)
+    except sqlite3.Error as exc:
+        return ledger_error(state, "execution", exc)
     try:
         import codex_compatibility
         problems = codex_compatibility.check(module, snapshot, state, OWNER.parent, HOOKS)
+    except sqlite3.Error as exc:
+        return ledger_error(state, "compatibility", exc)
     except ERRORS:
         problems = ["probe"]
         state.setdefault("compatibility", {})["problems"] = problems
@@ -705,7 +769,18 @@ def run():
             state = {"since": time.time()}
         try:
             check_recovery(state)
-            inspect_ledger(state)
+            # Hold the same generation for the observer, source repair and the
+            # compatibility fingerprint. Hook processes share this read lock.
+            try:
+                if (OPS / ".state").is_dir():
+                    sys.path.insert(0, str(OPS))
+                    import ledger_runtime
+                    with ledger_runtime.locked(OPS):
+                        inspect_ledger(state)
+                else:
+                    inspect_ledger(state)
+            except (*ERRORS, sqlite3.Error) as exc:
+                ledger_error(state, "observer", exc)
             check_watch(state)
         except Exception:
             # A broken observer must not disable the independent transport.

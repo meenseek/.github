@@ -14,7 +14,11 @@ import sys
 
 spec = importlib.util.spec_from_file_location("improvement_completion", Path(__file__).with_name("check_completion.py"))
 c = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(c)
+runtime = getattr(sys.modules.get("ledger_runtime"), "ACTIVE", None)
+if runtime:
+    runtime.execute(Path(spec.origin), vars(c))
+else:
+    spec.loader.exec_module(c)
 
 
 def nonempty_list(value):

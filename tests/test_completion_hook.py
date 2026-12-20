@@ -2525,7 +2525,7 @@ class HookTests(unittest.TestCase):
     def test_installed_cli_does_not_create_local_bytecode(self):
         runtime = self.f.root / "runtime"; runtime.mkdir()
         import shutil
-        for name in ("completion_hook.py", "check_completion.py"):
+        for name in ("completion_hook.py", "completion_adapter.py", "check_completion.py"):
             shutil.copyfile(SCRIPT.with_name(name), runtime / name)
         done = subprocess.run([sys.executable, "-I", str(runtime / "completion_hook.py"), "--bindings", str(self.root), "hook"],
                               input=json.dumps(self.payload).encode(), capture_output=True, timeout=10)
@@ -2585,7 +2585,7 @@ class HookTests(unittest.TestCase):
         import shutil
         runtime = self.f.root / ".github" / "scripts"
         runtime.mkdir(parents=True)
-        for name in ("completion_hook.py", "check_completion.py"):
+        for name in ("completion_hook.py", "completion_adapter.py", "check_completion.py"):
             shutil.copyfile(SCRIPT.with_name(name), runtime / name)
         with tempfile.TemporaryDirectory() as temporary:
             linked = Path(temporary).resolve() / "linked"

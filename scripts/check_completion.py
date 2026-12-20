@@ -53,10 +53,18 @@ class CompletionError(ValueError):
     pass
 
 
+def load_observer(spec, module):
+    runtime = getattr(sys.modules.get("ledger_runtime"), "ACTIVE", None)
+    if runtime:
+        runtime.execute(Path(spec.origin), vars(module))
+    else:
+        spec.loader.exec_module(module)
+
+
 def improvement_observer():
     spec = importlib.util.spec_from_file_location("completion_improvement", Path(__file__).with_name("check_improvement.py"))
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    load_observer(spec, module)
     module.c = SimpleNamespace(**globals())
     return module
 
@@ -78,7 +86,8 @@ def observe_installation_update(checks, expectations, repositories, preserved):
     """Recheck observation installation when this task changed its completion scripts."""
     completion = Path(__file__).resolve().parents[1]
     operations = completion.parent / "operations"
-    sources = {"scripts/check_completion.py", "scripts/completion_hook.py", "scripts/check_improvement.py"}
+    sources = {"scripts/check_completion.py", "scripts/completion_hook.py", "scripts/completion_adapter.py",
+               "scripts/check_improvement.py", "scripts/ledger_watchdog.py"}
     affected = {}
     for key, check in checks.items():
         if check["kind"] != "git_source":
@@ -125,16 +134,26 @@ def observe_installation_update(checks, expectations, repositories, preserved):
     saved_path = sys.path[:]
     try:
         sys.path.insert(0, str(operations))
-        spec.loader.exec_module(module)
+        load_observer(spec, module)
         # The installer imports its sibling helpers during verification.
         store = module.WorkStore(module.DEFAULT_ROOT, read_only=True)
         module.verify_execution_installation(store)
     finally:
         sys.path[:] = saved_path
+    verify_active_sources(affected)
     for source, expected in affected.items():
         if working_source_sha(source) != expected:
             raise CompletionError("Completion sources changed while checking the observation installation")
     return {"affected_sources": sorted(affected), "installation_current": True}
+
+
+def verify_active_sources(affected):
+    runtime = getattr(sys.modules.get("ledger_runtime"), "ACTIVE", None)
+    if runtime:
+        for source, expected in affected.items():
+            text = runtime.files.get(Path(source))
+            if text is None or sha(text.encode()) != expected:
+                raise CompletionError("Install the reviewed completion sources before cleanup")
 
 
 def canonical(value):
