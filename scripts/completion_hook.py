@@ -97,7 +97,7 @@ LEDGER_ALERTS = {
     "hold": ("원장 저장 실패로 정리 보류", "기록을 보존했습니다. 자동 복구가 설치된 환경에서는 원장 연결 후 정리를 재검사합니다."),
     "pending": ("작업 원장 반영 대기", "정리는 끝났습니다. 원장 연결 후 저장한 정리 정보를 다시 확인합니다."),
     "review": ("작업 원장 복구 확인 필요", "자동 복구를 마치지 못했습니다. Codex에 원본과 보류된 정리 확인을 요청하세요."),
-    "recovered": ("작업 원장 복구 완료", "대기 중이던 기록과 요청된 정리의 원장 반영을 확인했습니다."),
+    "recovered": ("작업 원장 복구 완료", "재시도가 끝났습니다. 실행 기록이 없는 정리는 완료 증빙만 보존합니다."),
 }
 
 
@@ -308,6 +308,19 @@ def measurement_event(payload, explicit_root=None):
     return {}
 
 
+def released_without_run(store, job):
+    if job.get("pointer") is not None or job.get("turns") != [] or job.get("stopped") is not False:
+        return False
+    with store.connection() as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT data FROM outbox WHERE id=?", (job["task"],)).fetchone()
+        if not row:
+            return False
+        proof = json.loads(row[0])
+        return (proof.get("binding_path") == str(pointer(ROOT, job["session"]))
+                and store.unmeasured_cleanup(db, job, proof))
+
+
 def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=None, observer=None):
     """Keep the retry inputs until the installed observer has a durable handoff."""
     bound = None
@@ -329,6 +342,11 @@ def measurement_cleanup(state, answer, *, binding_path, preparing=False, scope=N
             if answer.get("stopped") and state.get("scope"):
                 defer_ledger(state, answer, existing_only=True)
             return observed
+        if state.get("scope") and released_without_run(store, {
+                "task": state["task_id"], "session": state["session_id"], "scope": state["scope"]["sha256"],
+                "turns": answer.get("measurement_turns", []), "pointer": None, "stopped": answer.get("stopped")}):
+            defer_ledger(state, answer, existing_only=True, unmeasured=True)
+            return {"task_id":state["task_id"], "recorded":False, "unmeasured":True}
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         if preparing:
             if bound and isinstance(exc, getattr(bound[0], 'RepairIncomplete', ())):
@@ -381,7 +399,7 @@ def replace(filename, value, expected):
 RETRY_ERRORS = (c.CompletionError, OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error)
 
 
-def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None):
+def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None, unmeasured=False):
     """Store retry coordinates only. Never stage user text, API arguments or ledger rows."""
     try:
         session = c.text(state["session_id"])
@@ -408,7 +426,15 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
             previous = c.raw_file(name) if name.exists() else None
             if existing_only and not previous:
                 return
-            if previous:
+            if unmeasured:
+                # Advance only the same plain pre-release ticket. The normal snapshot
+                # check will retry the new generation without consuming other checks.
+                old = c.decode(previous)
+                pointers = {answer["resource_state"]["sha256"], c.sha(c.canonical(state) + b"\n")}
+                if (old.get("pointer") not in pointers
+                        or dict(old, pointer=None) != dict(job, generation=old.get("generation"))):
+                    return
+            elif previous:
                 old = c.decode(previous)
                 # A session-wide retry must not be narrowed by a later turn-specific event.
                 if old.get("session_check") or not old["turns"] or not job["turns"]:
@@ -554,6 +580,9 @@ def retry_cleanup(observer, job):
     binding = pointer(ROOT, session)
     observed = {}
     with locked(ROOT):
+        # A released direct cleanup has no remaining operation on the session pointer.
+        if released_without_run(store, job):
+            return
         attached = os.path.lexists(binding)
         if attached:
             state, before = load_state(binding)

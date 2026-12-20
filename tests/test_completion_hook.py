@@ -277,6 +277,70 @@ class LedgerNotificationTests(unittest.TestCase):
 
 
 class HookTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_released_unmeasured_cleanup_preserves_proof_and_new_owner(self):
+        root = self.f.root / ".github/.completion"
+        root.mkdir(mode=0o700, parents=True)
+        records = self.f.root / ".completion-records/task-original"
+        records.parent.mkdir(exist_ok=True)
+        module, store = h.measurement_store(self.f.root / "ledger")
+        binding = root / "s.json"
+        state = dict(task_id="old", session_id="s", scope=dict(sha256="a"*64))
+        proof = dict(task_id="old", session_id="s", scope_sha256="a"*64, binding_path=str(binding),
+                     record_root=str(records), records_removed=str(records), complete=True, stopped=False,
+                     failures=[], exceptions={}, checked_at=module.stamp(),
+                     resource_state=dict(path=str(binding), sha256="b"*64),
+                     **{k:dict(path=str(records/k), sha256="c"*64) for k in ("scope_review","result","final_review")})
+        with mock.patch.object(h, "ROOT", root), mock.patch.object(h, "measurement_store", return_value=(module,store)), \
+                mock.patch.object(module, "verify_execution_installation"):
+            store.remember_cleanup("old", proof)
+            result = h.measurement_cleanup(state, dict(proof, binding_released=True), binding_path=binding)
+            self.assertTrue(result["unmeasured"])
+            self.assertFalse(result["recorded"])
+            self.assertFalse((root/"ledger-retry").exists())
+            def snapshot():
+                with store.connection() as db:
+                    return db.execute("SELECT data FROM outbox WHERE id='old'").fetchone()[0]
+            original = snapshot()
+            h.defer_ledger(state, proof)
+            name, = (root/"ledger-retry").glob("*.json")
+            job = json.loads(name.read_bytes())
+            binding.write_text(json.dumps(dict(intent="closure", session_id="s", task_id="new", scope=None)))
+            binding.chmod(0o600)
+            before = binding.read_bytes()
+            for change in (dict(turns=["t"]), dict(pointer="b"*64), dict(stopped=True),
+                           dict(scope="d"*64), dict(verify_turns=["t"]), dict(session_check=True)):
+                self.assertFalse(h.released_without_run(store, dict(job, **change)))
+            records.mkdir()
+            self.assertFalse(h.released_without_run(store, job))
+            records.rmdir()
+            h.recover_ledger()
+            self.assertFalse(name.exists())
+            self.assertEqual(binding.read_bytes(), before)
+            self.assertEqual(original, snapshot())
+            self.assertEqual(store.report()["coverage"]["cleanup_unmeasured"], 1)
+            # A failed preparation left a pointer-bound ticket before a manual retry.
+            h.replace(binding, state, h.c.sha(before))
+            with mock.patch.object(store, "remember_cleanup", side_effect=h.sqlite3.OperationalError("busy")):
+                with self.assertRaises(h.c.CompletionError):
+                    h.measurement_cleanup(state, proof, binding_path=binding, preparing=True,
+                                          scope=dict(record_root={"path":str(records)}))
+            old = json.loads(name.read_bytes())
+            self.assertIsNotNone(old["pointer"])
+            binding.unlink()
+            result = h.measurement_cleanup(state, dict(proof, binding_released=True), binding_path=binding)
+            self.assertTrue(result["unmeasured"])
+            updated = json.loads(name.read_bytes())
+            self.assertIsNone(updated["pointer"])
+            self.assertNotEqual(old["generation"], updated["generation"])
+            h.recover_ledger()
+            self.assertFalse(name.exists())
+            self.assertEqual(original, snapshot())
+            with store.connection(write=True) as db:
+                store._turn(db, "s", "late")
+            self.assertFalse(h.released_without_run(store, job))
+            self.assertEqual(len(store.report()["pending_cleanup"]), 1)
+
     def recovery_fixture(self, component=False):
         module, store = h.measurement_store(self.f.root / "observations")
         store.source_roots = [self.f.root]

@@ -360,6 +360,26 @@ class LedgerTests(unittest.TestCase):
         self.path.write_bytes(b"substitute")
         self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
 
+    def test_quota_is_separate_from_verified_and_late_tool_restores_incidents(self):
+        at = self.module.stamp()
+        attr = dict(turn_id="t", root_turn_id="t", turn_trigger="automation_cron_scheduled")
+        rows = [("session_meta", dict(id="s", originator="Codex Desktop")),
+                ("event_msg", dict(type="task_started", turn_id="t", root_turn_id="t", turn_attribution=attr)),
+                ("response_item", dict(type="configuration_update", reasoning={"effort":"high"})),
+                ("event_msg", dict(type="task_complete", turn_id="t", root_turn_id="t", last_agent_message=None,
+                                   error={"codex_error_info":"usage_limit_exceeded"}))]
+        self.path.write_text("".join(json.dumps(dict(type=k,timestamp=at,payload=p)) + "\n" for k,p in rows))
+        self.store.sync("s", self.path)
+        with mock.patch.object(v.time, "time", return_value=time.time() + 1200):
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(self.state["quota_rejected"], 1)
+            self.assertFalse(self.state.get("incidents"))
+            with self.store.connection(write=True) as db:
+                db.execute("INSERT INTO tool_events VALUES ('s','t','call','{}')")
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(self.state["quota_rejected"], 0)
+            self.assertEqual(set(self.state["incidents"]), {"silent","assignment"})
+
     def test_missed_hook_uses_execution_not_idle_time(self):
         v.inspect_execution(self.store, self.state)
         self.assertFalse(self.state["incidents"])

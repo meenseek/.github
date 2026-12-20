@@ -35,7 +35,7 @@ NOTICES = {
     "hold": "정리 보류 · 원장 인계 전이라 기록을 보존했습니다. 자동으로 재검사합니다.",
     "pending": "정산 대기 · 정리 후 원장 확인이 지연되어 다시 확인합니다.",
     "review": "확인 필요 · 자동 복구가 보류됐습니다. 원본과 업무 연결을 확인해 주세요.",
-    "recovered": "복구 완료 · 대기 기록과 요청된 정리의 원장 반영을 확인했습니다.",
+    "recovered": "복구 완료 · 재시도가 끝났습니다. 실행 기록이 없는 정리는 완료 증빙만 보존합니다.",
     "timer": "복구 타이머 이상 · 자동 정리가 지연됩니다. 서비스 설치 상태를 확인해 주세요.",
     "service": "복구 실행 지연 · 보류 기록이 남아 있습니다. 복구 서비스 상태를 확인해 주세요.",
     "ledger": "원장 접근 실패 · 자동 정산이 지연됩니다. 외장 저장소 연결과 쓰기 상태를 확인해 주세요.",
@@ -477,7 +477,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
     cutoff = state["since"]
     missing = False
     unbound, candidates = set(), set()
-    rejected = 0
+    terminal = dict(quota_rejected=0, exec_response=0, exec_failed=0)
     with store.connection() as db:
         db.execute("BEGIN")
         ambiguous = store.ambiguous_usage(db)
@@ -491,8 +491,9 @@ def inspect_execution(store, state, *, handoff_failed=False):
             pulse = WATCH / (hashlib.sha256(row["session"].encode()).hexdigest() + ".pulse")
             # Automatic starts have no submit. They still require their own usage and Stop.
             kind = store.start_type(data)
-            if kind == "cron" and store.quota_rejected(db, row, data):
-                rejected += 1
+            reason = store.terminal_observation(db, row, data)
+            if reason and (row["session"], row["id"]) not in ambiguous:
+                terminal[reason] += 1
                 continue
             automatic = (kind in ("heartbeat", "cron", "resume", "app_thread") and not data.get("issues")
                          and (row["session"], row["id"]) not in ambiguous
@@ -524,10 +525,17 @@ def inspect_execution(store, state, *, handoff_failed=False):
                             if proof in state.get("reviewed", {}).get("assignment", []):
                                 continue
                     unbound.add(key)
-        dangling = db.execute("""SELECT 1 FROM outbox WHERE json_extract(data,'$.binding_released')=1
-            AND json_extract(data,'$.cleanup_observed_at') >= ? LIMIT 1""",
-            (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)).fetchone()
-    state["quota_rejected"] = rejected
+        dangling, unmeasured = False, 0
+        for task, raw in db.execute("""SELECT id,data FROM outbox WHERE json_extract(data,'$.binding_released')=1
+                AND json_extract(data,'$.cleanup_observed_at') >= ?""",
+                (dt.datetime.fromtimestamp(cutoff, dt.timezone.utc).isoformat(),)):
+            proof = json.loads(raw)
+            if (proof.get("task_id") == task and proof.get("binding_path") == str(ROOT / (str(proof.get("session_id")) + ".json"))
+                    and store.unmeasured_cleanup(db, None, proof)):
+                unmeasured += 1
+            else:
+                dangling = True
+    state.update(terminal, cleanup_unmeasured=unmeasured)
     retain_reviews(state, "assignment", candidates)
     observe(state, "silent", missing)
     if dangling:
