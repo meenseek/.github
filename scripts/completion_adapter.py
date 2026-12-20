@@ -274,14 +274,14 @@ def retryable_lock(exc):
             and (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
 
 
-def record_event(payload, explicit_root):
+def record_event(payload, explicit_root, received):
     bound = measurement_store(explicit_root)
     if not bound:
         return {}
     module, store = bound
     if payload.get("hook_event_name") not in {"SessionStart", "Stop", "SessionEnd"}:
         store.reconcile_cleanup()
-    measured = module.consume_hook(payload, store)
+    measured = module.consume_hook(payload, store, received)
     if payload.get("hook_event_name") == "Stop" and payload.get("turn_id"):
         # Private observation, consumed here before constructing host output.
         measured["_closed_turn"] = closed_turn(store, payload)
@@ -296,14 +296,14 @@ def measurement_event(payload, explicit_root=None):
     received = datetime.now(timezone.utc).isoformat()
     try:
         try:
-            return record_event(payload, explicit_root)
+            return record_event(payload, explicit_root, received)
         except sqlite3.OperationalError as exc:
             # Only the live hook can supply the intake and Stop evidence. Give
             # brief contention one new connection before deferring transcript work.
             if (explicit_root is not None or event not in {"SessionStart", "UserPromptSubmit", "Stop"}
                     or not retryable_lock(exc) or time.monotonic() - started > 5):
                 raise
-            return record_event(payload, explicit_root)
+            return record_event(payload, explicit_root, received)
     except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error) as exc:
         print(json.dumps({"measurement": "pending", "error_type": type(exc).__name__}), file=sys.stderr)
         report = event in {"UserPromptSubmit", "Stop"}
@@ -316,7 +316,9 @@ def measurement_event(payload, explicit_root=None):
                 except RETRY_ERRORS:
                     runtime = None
                 stop = {"stop_at":received, "stop_runtime":runtime}
-            defer_ledger(payload, source=True, stop=stop, warning="record" if report and not quiet else None)
+            intake = received if event == "UserPromptSubmit" and payload.get("turn_id") else None
+            defer_ledger(payload, source=True, stop=stop, intake=intake,
+                         warning="record" if report and not quiet else None)
         # Only the installed observer reports end-of-turn failures to the desktop.
         if event == "UserPromptSubmit" or (event == "Stop" and explicit_root is None):
             # SQLite extended result codes retain the primary code in the low byte.
@@ -423,7 +425,8 @@ def replace(filename, value, expected):
 RETRY_ERRORS = (c.CompletionError, OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error)
 
 
-def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None, unmeasured=False, stop=None):
+def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_only=False, warning=None,
+                 unmeasured=False, stop=None, intake=None):
     """Store retry coordinates only. Never stage user text, API arguments or ledger rows."""
     try:
         session = c.text(state["session_id"])
@@ -433,6 +436,8 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
             job = {"session": session, "source": path, "turns": [state["turn_id"]] if state.get("turn_id") else []}
             if stop is not None:
                 job["stops"] = {c.text(state["turn_id"]):stop}
+            if intake is not None:
+                job["intakes"] = {c.text(state["turn_id"]):intake}
             if path and Path(path).is_file():
                 info = Path(path).lstat()
                 job["file"] = [info.st_dev, info.st_ino, info.st_size]
@@ -478,12 +483,14 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                         raise ValueError("source replaced or truncated during outage")
                     job.setdefault("file", old["file"])
                 job["turns"] = list(dict.fromkeys(old["turns"] + job["turns"]))
+                if "intakes" in old:
+                    for turn, received in retry_receipts(old, "intakes").items():
+                        if not isinstance(received, str):
+                            raise ValueError("Invalid previous intake")
+                        job.setdefault("intakes", {})[turn] = received
                 if "stops" in old:
-                    if (not isinstance(old["stops"], dict) or not old["stops"]
-                            or set(old["stops"]) - set(old["turns"])):
-                        raise ValueError("Invalid previous stop observations")
                     stops = job.setdefault("stops", {})
-                    for turn, receipt in old["stops"].items():
+                    for turn, receipt in retry_receipts(old, "stops").items():
                         if (not isinstance(receipt, dict) or set(receipt) != {"stop_at", "stop_runtime"}
                                 or not isinstance(receipt["stop_at"], str)):
                             raise ValueError("Invalid previous stop receipt")
@@ -515,6 +522,15 @@ class UnverifiedTurn(ValueError):
         self.turn = turn
 
 
+def retry_receipts(job, field):
+    if field not in job:
+        return {}
+    receipts = job[field]
+    if not isinstance(receipts, dict) or not receipts or set(receipts) - set(job["turns"]):
+        raise ValueError(f"Unbound {field} evidence")
+    return receipts
+
+
 def replay_source(store, job):
     session = job["session"]
     path = job["source"]
@@ -535,10 +551,8 @@ def replay_source(store, job):
         raise ValueError("incomplete transcript replay")
     if result["pending_bytes"] or result["through_byte"] < info.st_size:
         raise ReplayPending()
-    if "stops" in job:
-        if not isinstance(job["stops"], dict) or not job["stops"] or set(job["stops"]) - set(job["turns"]):
-            raise ValueError("Unbound stop evidence")
-        store.replay_stops(session, job["stops"])
+    if "stops" in job or "intakes" in job:
+        store.replay_hook_receipts(session, retry_receipts(job, "stops"), retry_receipts(job, "intakes"))
     store.reconcile_attribution()
     exempt = set()
     restart = store.source_restart(session, job["turns"][0]) if job["turns"] else None

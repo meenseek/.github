@@ -219,10 +219,14 @@ class LedgerNotificationTests(unittest.TestCase):
         module, store = mock.Mock(), mock.Mock()
         module.consume_hook.return_value = {"hookSpecificOutput": {"additionalContext":"guidance"}}
         for event in ("SessionStart", "UserPromptSubmit", "Stop"):
-            with mock.patch.object(h, "measurement_store", side_effect=[busy, (module,store)]) as open_store:
-                self.assertEqual(h.measurement_event(dict(session_id="s", hook_event_name=event)),
+            with mock.patch.object(h, "measurement_store", side_effect=[busy, (module,store)]) as open_store, \
+                    mock.patch.object(h, "datetime") as clock:
+                clock.now.return_value.isoformat.side_effect = ["initial", "late"]
+                self.assertEqual(h.measurement_event(dict(session_id="s", hook_event_name=event,
+                                 **({"turn_id":"t"} if event == "UserPromptSubmit" else {}))),
                                  module.consume_hook.return_value)
                 self.assertEqual(open_store.call_count, 2)
+                self.assertEqual(module.consume_hook.call_args.args[2], "initial")
         self.assertFalse((self.runtime / "ledger-retry").exists())
         self.send.assert_not_called()
 
@@ -476,7 +480,7 @@ class HookTests(unittest.TestCase):
         self.assertTrue(self.records.exists() and self.state.exists() and self.retries())
         self.assertNotIn(mock.call("recovered"), self.notify.call_args_list)
 
-    def failed_source(self, *, turn="original"):
+    def failed_source(self, *, turn="original", manual=True):
         module, store = self.recovery_fixture()
         path = self.f.root / "source.jsonl"
         session = self.payload["session_id"]
@@ -493,7 +497,7 @@ class HookTests(unittest.TestCase):
                 mock.patch.object(h, "observation_module") as observer, mock.patch.object(h, "datetime") as now:
             observer.return_value.desktop_runtime.return_value = [1, 2, 3, 4]
             now.now.return_value = clock.fromisoformat("2030-01-01T00:00:01+00:00")
-            for event in ("UserPromptSubmit", "Stop"):
+            for event in (("UserPromptSubmit", "Stop") if manual else ("Stop",)):
                 h.measurement_event(dict(self.payload, turn_id=turn, transcript_path=str(path),
                                          hook_event_name=event, prompt="private prompt"))
         self.assertEqual(len(self.retries()), 1)
@@ -519,9 +523,35 @@ class HookTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT offset FROM sources").fetchone()[0], path.stat().st_size)
             data = json.loads(db.execute("SELECT data FROM turns WHERE id='original'").fetchone()[0])
             self.assertEqual(data["stop_at"], "2030-01-01T00:00:01+00:00")
+            self.assertEqual(data["intake_at"], "2030-01-01T00:00:01+00:00")
             self.assertEqual(data["stop_runtime"], [1, 2, 3, 4])
         self.assertFalse(self.retries())
         self.assertEqual(self.notify.call_args_list.count(mock.call("recovered")), 1)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_replay_preserves_initial_intake_and_rejects_mistargeted_receipts(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        ticket, = self.retries()
+        original = json.loads(ticket.read_bytes())["intakes"]
+        self.assertEqual(original, {"original":"2030-01-01T00:00:01+00:00"})
+        h.defer_ledger(dict(self.payload, turn_id="original", transcript_path=str(path)),
+                       source=True, intake="2030-01-01T00:00:05+00:00")
+        job = json.loads(ticket.read_bytes())
+        self.assertEqual(job["intakes"], original)
+        for invalid in ({}, {"other":original["original"]}, {"original":False},
+                        {"original":"2029-12-31T23:59:59Z"}, {"original":"2030-01-01T00:00:02Z"}):
+            with self.assertRaises(ValueError):
+                h.replay_source(store, dict(job, intakes=invalid))
+        with store.connection() as db:
+            data = json.loads(db.execute("SELECT data FROM turns WHERE id='original'").fetchone()[0])
+            self.assertNotIn("intake_at", data)
+            self.assertNotIn("stop_at", data)
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        with store.connection() as db:
+            data = json.loads(db.execute("SELECT data FROM turns WHERE id='original'").fetchone()[0])
+            self.assertEqual(data["intake_at"], original["original"])
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_stop_retry_retains_turn_identity_across_other_retries(self):
@@ -677,7 +707,7 @@ class HookTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_session_restart_does_not_claim_history_or_hide_unresolved_work(self):
-        path, store = self.failed_source(turn="resume")
+        path, store = self.failed_source(turn="resume", manual=False)
         session = self.payload["session_id"]
         rows = path.read_bytes().splitlines(keepends=True)
         start = json.loads(rows[1])
@@ -763,7 +793,7 @@ class HookTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_scheduled_retry_accepts_only_proven_source_without_a_user_binding(self):
-        path, store = self.failed_source(turn="scheduled")
+        path, store = self.failed_source(turn="scheduled", manual=False)
         session = self.payload["session_id"]
         store.sync(session, path)
         with store.connection(write=True) as db:
@@ -794,7 +824,7 @@ class HookTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_cron_retry_does_not_extend_to_resume_or_manual_delivery(self):
-        path, store = self.failed_source(turn="cron")
+        path, store = self.failed_source(turn="cron", manual=False)
         session = self.payload["session_id"]
         store.sync(session, path)
         for kind, intake in (("resume", None), ("cron", "manual"), ("cron", None)):

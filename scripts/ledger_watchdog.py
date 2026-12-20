@@ -185,18 +185,26 @@ def ctl(*args):
                                    text=True, stderr=subprocess.DEVNULL, timeout=4).strip()
 
 
-def properties(unit):
+def raw_properties(unit):
     fields = ("FragmentPath,DropInPaths,ActiveState,UnitFileState,Result,NeedDaemonReload,"
               "LastTriggerUSec,ActiveEnterTimestamp")
     return dict(line.split("=", 1) for line in ctl("show", "--timestamp=unix", unit, "-p", fields).splitlines() if "=" in line)
 
 
-def unit_ok(unit):
+def unit_ok(unit, info=None):
     target = UNITS / unit
-    info = properties(unit)
+    if info is None:
+        info = raw_properties(unit)
     return (info.get("FragmentPath") == str(target) and not info.get("DropInPaths")
             and info.get("NeedDaemonReload") == "no" and target.resolve() == target
             and target.read_bytes() == (OWNER / "systemd" / unit).read_bytes())
+
+
+def properties(unit):
+    info = raw_properties(unit)
+    if not unit_ok(unit, info):
+        raise ValueError("Unverified systemd unit")
+    return info
 
 
 def timer_ok():
@@ -207,10 +215,10 @@ def timer_ok():
 
 
 def check_timer():
-    if not unit_ok(TIMER) or not unit_ok(SERVICE):
-        return "blocked"
-    if timer_ok():
-        return "ok"
+    return "ok" if timer_ok() else "repair"
+
+
+def repair_timer():
     if properties(TIMER).get("UnitFileState") == "disabled":
         ctl("enable", TIMER)
     ctl("restart", TIMER)
@@ -219,7 +227,7 @@ def check_timer():
 
 def check_watch(state):
     unit = "codex-ledger-watchdog.timer"
-    if not unit_ok(unit) or not unit_ok("codex-ledger-watchdog.service"):
+    if not unit_ok("codex-ledger-watchdog.service"):
         observe(state, "watch", True)
         return
     status = properties(unit)
@@ -754,12 +762,22 @@ def inspect_ledger(state):
 def check_recovery(state):
     try:
         timer = check_timer()
-        observe(state, "timer", timer == "blocked", repaired=timer == "repaired")
-        if timer == "blocked":
-            return
-        jobs = list((ROOT / "ledger-retry").glob("*.json"))
+    except ERRORS:
+        timer = "blocked"
+    try:
         status = properties(SERVICE)
-        failed = status.get("Result") != "success"
+    except ERRORS:
+        status = None
+    if timer == "repair":
+        try:
+            timer = repair_timer() if status is not None else "blocked"
+        except ERRORS:
+            timer = "blocked"
+    observe(state, "timer", timer == "blocked", repaired=timer == "repaired")
+    # Request age is independent of systemd health. A blocked unit must not
+    # restart the clock, authorize a start, or clear a prior service incident.
+    try:
+        jobs = list((ROOT / "ledger-retry").glob("*.json"))
         now = time.time()
         if jobs:
             # Carry over the old single timestamp only when migrating the previous state.
@@ -768,16 +786,24 @@ def check_recovery(state):
                        for job in jobs}
             state["waiting_since"] = waiting
             state["waiting"] = min(waiting.values())
-            if (failed or now - state["waiting"] > 120) and status["ActiveState"] not in {"active", "activating"}:
-                ctl("start", "--no-block", SERVICE)
         else:
             state.pop("waiting", None)
             state.pop("waiting_since", None)
-        observe(state, "service", failed)
         overdue = [key for key, at in state.get("waiting_since", {}).items() if now - at > 900]
         observe_problems(state, "backlog", overdue)
+        if timer == "blocked":
+            if status is None or status.get("Result") != "success":
+                observe(state, "service", True)
+            return
+        if status is None:
+            observe(state, "service", True)
+            return
+        failed = status.get("Result") != "success"
+        if jobs and (failed or now - state["waiting"] > 120) and status["ActiveState"] not in {"active", "activating"}:
+            ctl("start", "--no-block", SERVICE)
     except ERRORS:
-        observe(state, "timer", True)
+        failed = True
+    observe(state, "service", failed)
 
 
 def run():

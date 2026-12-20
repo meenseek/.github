@@ -24,15 +24,36 @@ class WatchdogTests(unittest.TestCase):
         self.ctl = self.enterContext(mock.patch.object(v, "ctl", return_value=""))
 
     def test_repair_requires_both_reviewed_units_and_positive_readback(self):
-        with mock.patch.object(v, "unit_ok", side_effect=[True, False]):
-            self.assertEqual(v.check_timer(), "blocked")
+        with mock.patch.object(v, "unit_ok", side_effect=[True, False]), \
+                mock.patch.object(v, "raw_properties", return_value={}):
+            state = {}
+            v.check_recovery(state)
+            self.assertEqual(set(state["incidents"]), {"timer","service"})
         self.ctl.assert_not_called()
         for after in (False, True):
-            with mock.patch.object(v, "unit_ok", return_value=True), \
-                    mock.patch.object(v, "timer_ok", side_effect=[False, after]), \
-                    mock.patch.object(v, "properties", return_value={"UnitFileState": "disabled"}):
-                self.assertEqual(v.check_timer(), "repaired" if after else "blocked")
+            with mock.patch.object(v, "timer_ok", side_effect=[False, after]), \
+                    mock.patch.object(v, "properties", return_value={"UnitFileState": "disabled","Result":"success"}):
+                state = {}
+                v.check_recovery(state)
+                self.assertEqual("timer" in state["incidents"], not after)
             self.assertEqual(self.ctl.call_args_list[-2:], [mock.call("enable", v.TIMER), mock.call("restart", v.TIMER)])
+
+    def test_service_inspection_uses_one_snapshot_and_never_flaps_timer(self):
+        state = {}
+        def queried(unit):
+            if unit == v.SERVICE:
+                raise OSError()
+            return dict(ActiveState="active", UnitFileState="enabled", Result="success",
+                        LastTriggerUSec="@"+str(int(time.time())))
+        with mock.patch.object(v, "raw_properties", side_effect=queried) as show, \
+                mock.patch.object(v, "unit_ok", return_value=True):
+            for _ in range(4):
+                v.check_recovery(state)
+                v.deliver(self.root)
+            self.assertEqual(show.call_args_list, [mock.call(v.TIMER),mock.call(v.SERVICE)]*4)
+        self.assertEqual(set(state["incidents"]), {"service"})
+        self.post.assert_called_once()
+        self.ctl.assert_not_called()
 
     def test_frozen_active_timer_and_backlog(self):
         status = {"ActiveState": "active", "UnitFileState": "enabled", "Result": "success",
@@ -59,6 +80,51 @@ class WatchdogTests(unittest.TestCase):
         health = json.loads((self.root / "health.json").read_bytes())
         self.assertEqual(health["last_ledger_error"]["type"], "ImportError")
         self.assertNotIn("private", json.dumps(health))
+
+    def test_service_exception_is_one_incident_and_does_not_hide_overdue_jobs(self):
+        folder = self.root / "ledger-retry"
+        folder.mkdir()
+        (folder / "first.json").touch()
+        state = {}
+        with mock.patch.object(v, "check_timer", return_value="ok"), \
+                mock.patch.object(v, "properties", side_effect=OSError()) as status, \
+                mock.patch.object(v.time, "time", return_value=1000) as clock:
+            for at in (1000, 1060, 1120, 1901):
+                clock.return_value = at
+                v.check_recovery(state)
+                v.deliver(self.root)
+            self.assertEqual(self.post.call_count, 2)
+            self.assertIn(v.NOTICES["service"], self.post.call_args_list[0].args[0])
+            self.assertIn(v.NOTICES["backlog"], self.post.call_args_list[1].args[0])
+            self.assertEqual(state["incidents"], {"service":1000, "backlog":1901})
+            status.side_effect = None
+            status.return_value = {"Result":"failed", "ActiveState":"inactive"}
+            self.ctl.side_effect = OSError()
+            v.check_recovery(state)
+            self.assertEqual(state["incidents"], {"service":1000, "backlog":1901})
+            self.assertFalse(list(self.root.glob("*.pending")))
+            status.return_value = {"Result":"success", "ActiveState":"active"}
+            v.check_recovery(state)
+            self.assertEqual(set(state["incidents"]), {"backlog"})
+            self.assertTrue((self.root / "service-ok.pending").is_file())
+
+    def test_blocked_timer_preserves_distinct_deadlines_without_starting_service(self):
+        folder = self.root / "ledger-retry"
+        folder.mkdir()
+        (folder / "first.json").touch()
+        state = {}
+        with mock.patch.object(v, "check_timer", side_effect=["blocked", OSError(), "blocked"]), \
+                mock.patch.object(v, "properties", return_value={"Result":"success"}), \
+                mock.patch.object(v.time, "time", return_value=1000) as clock:
+            v.check_recovery(state)
+            (folder / "second.json").touch()
+            clock.return_value = 1800
+            v.check_recovery(state)
+            clock.return_value = 1901
+            v.check_recovery(state)
+        self.assertEqual(state["backlog_notified"], ["first"])
+        self.assertEqual(state["waiting_since"], {"first":1000, "second":1800})
+        self.ctl.assert_not_called()
 
     def test_ledger_diagnostic_is_local_and_survives_recovery(self):
         module, store = mock.Mock(), mock.MagicMock()
