@@ -95,6 +95,70 @@ class WatchdogTests(unittest.TestCase):
             v.deliver(self.root)
             self.assertNotIn("private", self.post.call_args.args[0])
 
+    def test_readonly_rollback_outside_compatibility_is_immediately_reported(self):
+        error = v.sqlite3.OperationalError("private")
+        error.sqlite_errorcode = v.sqlite3.SQLITE_READONLY_ROLLBACK
+        with (mock.patch.object(v, "observer", side_effect=error) as opening,
+              mock.patch.object(v.time, "sleep") as pause, mock.patch.object(v, "queue") as notice):
+            v.inspect_ledger({})
+        opening.assert_called_once()
+        pause.assert_not_called()
+        notice.assert_called_once_with(self.root, "ledger")
+
+    def test_only_compatibility_readonly_rollback_retries_once_on_a_fresh_snapshot(self):
+        def failure(code):
+            error = v.sqlite3.OperationalError("private")
+            error.sqlite_errorcode = code
+            return error
+
+        rollback = v.sqlite3.SQLITE_READONLY_ROLLBACK
+        for first, second in ((rollback, None), (rollback, rollback), (rollback, v.sqlite3.SQLITE_IOERR),
+                              (v.sqlite3.SQLITE_READONLY, None), (v.sqlite3.SQLITE_IOERR, None)):
+            module, original, writer, fresh = mock.Mock(), mock.Mock(), mock.MagicMock(), mock.Mock()
+            original.root = self.root
+            module.DEFAULT_ROOT = self.root
+            module.WorkStore.side_effect = [writer, fresh]
+            state = {"compatibility": {"last_tick": 1}}
+
+            def check(owner, snapshot, health, workspace, hooks):
+                self.assertEqual(health["compatibility"], {"last_tick": 1})
+                health["compatibility"]["last_tick"] = 2
+                if snapshot is original:
+                    raise failure(first)
+                self.assertIs(snapshot, fresh)
+                if second:
+                    raise failure(second)
+                return []
+
+            with (self.subTest(first=first, second=second),
+                  mock.patch.object(v, "observer", return_value=(module, original)),
+                  mock.patch.object(v, "verify_hooks", return_value="ok"),
+                  mock.patch.object(v, "finish_handoffs", return_value=False) as handoff,
+                  mock.patch.object(v, "inspect_sources", return_value=False) as sources,
+                  mock.patch.object(v, "inspect_execution") as execution,
+                  mock.patch.object(v.time, "sleep") as pause, mock.patch.object(v, "queue") as notice,
+                  mock.patch.dict("sys.modules", codex_compatibility=mock.Mock(check=check))):
+                v.inspect_ledger(state)
+                handoff.assert_called_once_with(writer)
+                sources.assert_called_once()
+                execution.assert_called_once()
+                expected = [mock.call(self.root)]
+                if first == rollback:
+                    expected.append(mock.call(self.root, read_only=True))
+                    pause.assert_called_once_with(0.05)
+                else:
+                    pause.assert_not_called()
+                self.assertEqual(module.WorkStore.call_args_list, expected)
+                self.assertEqual(state["last_ledger_error"]["stage"], "compatibility")
+                self.assertEqual(state["last_ledger_error"]["sqlite_errorcode"], second or first)
+                self.assertNotIn("private", json.dumps(state))
+                if first == rollback and second is None:
+                    notice.assert_not_called()
+                    self.assertEqual(state["compatibility"]["last_tick"], 2)
+                else:
+                    notice.assert_called_once_with(self.root, "ledger")
+                    self.assertEqual(state["compatibility"]["last_tick"], 1)
+
     def test_repeated_notifications_do_not_wake_retry_loop(self):
         self.assertTrue(v.queue(self.root, "review"))
         self.assertFalse(v.queue(self.root, "review"))

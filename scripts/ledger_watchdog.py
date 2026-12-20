@@ -641,7 +641,7 @@ def finish_one(store, task, proof):
                                 "cleanup_observation_basis": proof.get("cleanup_observation_basis", "recovered")})
 
 
-def ledger_error(state, stage, exc):
+def record_ledger_error(state, stage, exc):
     # Neither the exception text nor names supplied by an imported observer
     # are safe to persist. Keep one local diagnostic, including after recovery.
     known = (*ERRORS, FileNotFoundError, PermissionError, ModuleNotFoundError,
@@ -657,14 +657,45 @@ def ledger_error(state, stage, exc):
     if isinstance(exc, OSError) and type(exc.errno) is int:
         detail["errno"] = exc.errno
     state["last_ledger_error"] = detail
+    return detail
+
+
+def ledger_error(state, stage, exc):
+    detail = record_ledger_error(state, stage, exc)
+    code = detail.get("sqlite_errorcode")
     # A momentary writer conflict is not evidence of a detached volume.
-    if (isinstance(exc, sqlite3.OperationalError) and type(code) is int
+    if (isinstance(exc, sqlite3.OperationalError) and code is not None
             and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+        now = detail["at"]
         if now - state.setdefault("ledger_busy_since", now) < 30:
             return
     else:
         state.pop("ledger_busy_since", None)
     observe(state, "ledger", True)
+
+
+def inspect_compatibility(module, snapshot, state):
+    for attempt in range(2):
+        if attempt:
+            # Leave journal recovery to the writer. Never repeat collection or handoff.
+            time.sleep(0.05)
+            snapshot = module.WorkStore(snapshot.root, read_only=True)
+        # The probe can reuse and update the previous observation in place.
+        probe = {"compatibility": state.get("compatibility", {}).copy()}
+        try:
+            import codex_compatibility
+            problems = codex_compatibility.check(module, snapshot, probe, OWNER.parent, HOOKS)
+        except sqlite3.OperationalError as exc:
+            if attempt or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            record_ledger_error(state, "compatibility", exc)
+            continue
+        except ERRORS:
+            problems = ["probe"]
+            state.setdefault("compatibility", {})["problems"] = problems
+            return problems
+        state["compatibility"] = probe["compatibility"]
+        return problems
 
 
 def inspect_ledger(state):
@@ -713,13 +744,9 @@ def inspect_ledger(state):
     except sqlite3.Error as exc:
         return ledger_error(state, "execution", exc)
     try:
-        import codex_compatibility
-        problems = codex_compatibility.check(module, snapshot, state, OWNER.parent, HOOKS)
-    except sqlite3.Error as exc:
+        problems = inspect_compatibility(module, snapshot, state)
+    except (*ERRORS, sqlite3.Error) as exc:
         return ledger_error(state, "compatibility", exc)
-    except ERRORS:
-        problems = ["probe"]
-        state.setdefault("compatibility", {})["problems"] = problems
     observe_problems(state, "compatibility", problems)
     state.pop("ledger_busy_since", None)
     observe(state, "ledger", False)
