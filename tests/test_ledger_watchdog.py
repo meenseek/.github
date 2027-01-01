@@ -828,6 +828,77 @@ class LedgerTests(unittest.TestCase):
         self.assertIn("silent",self.state["incidents"])
         self.assertIn("assignment",self.state["incidents"])
 
+    def test_assignment_burst_does_not_hide_a_new_client_or_handoff(self):
+        now = time.time()
+        state = {"assignment_notified": ["old"], "incidents": {"assignment": now-3600}}
+        def observe(seconds, users, other=()):
+            with mock.patch.object(v.time, "time", return_value=now+seconds):
+                v.observe_problems(state, "assignment", {"old", *users, *other}, batchable=set(users))
+        with mock.patch.object(v, "queue") as notice:
+            observe(0, ["a"])
+            observe(60, ["a", "b"])
+            observe(120, ["b", "c"])
+            self.assertEqual(notice.call_count, 1)
+            self.assertEqual(state["assignment_notified"], ["b", "c", "old"])
+            observe(180, ["b", "c", "d"], ["manual"])
+            observe(240, ["b", "d"], ["manual", "handoff"])
+            self.assertEqual(notice.call_count, 3)
+            observe(899, ["b", "d", "e"])
+            self.assertEqual(notice.call_count, 3)
+            observe(900, ["d", "e", "f"])
+            self.assertEqual(notice.call_count, 4)
+            observe(901, ["g"])
+            self.assertEqual(notice.call_count, 5)
+            observe(902, [])
+            self.assertNotIn("assignment_batch", state)
+            observe(903, ["g"])
+            self.assertEqual(notice.call_count, 6)
+
+    def test_assignment_burst_requires_original_client_header_and_both_hooks(self):
+        now = time.time()
+        self.state["since"] = now-2400
+        def add(session, trigger=None, **extra):
+            path = self.path.with_name("rollout-test-" + session + ".jsonl")
+            events = [json.loads(line) for line in self.path.read_text().splitlines()]
+            header = events[0]["payload"]
+            events[1]["timestamp"] = v.dt.datetime.fromtimestamp(now-1600, v.dt.timezone.utc).isoformat()
+            header.update(id=session, originator="orca_desktop", source="vscode", thread_source="user")
+            events[1]["payload"].update(root_turn_id="t", turn_attribution=dict(
+                turn_id="t", root_turn_id="t", parent_turn_id=None, turn_trigger=trigger))
+            events[2]["payload"].update(session_id=session, response_id=session)
+            path.write_text("".join(json.dumps(row)+"\n" for row in events))
+            self.store.sync(session, path)
+            stamp = lambda n: v.dt.datetime.fromtimestamp(now-n,v.dt.timezone.utc).isoformat()
+            data = dict(started_at=events[1]["timestamp"], intake_at=stamp(1599), stop_at=stamp(1501),
+                        ended_at=stamp(1500), status="completed", start_kind="unknown")
+            with self.store.connection(write=True) as db:
+                self.store._turn(db, session, "t", updates={**data, **extra})
+            for suffix in (".stop", ".pulse"):
+                (self.root / (v.hashlib.sha256(session.encode()).hexdigest()+suffix)).touch()
+            return path
+        with mock.patch.object(v, "queue") as notice:
+            first = add("one")
+            v.inspect_execution(self.store, self.state)
+            with first.open("ab") as stream:
+                stream.write(b'{"type":"in_progress"')
+            v.inspect_execution(self.store, self.state)
+            add("two")
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(notice.call_count, 1)
+            self.assertEqual(len(self.state["assignment_notified"]), 2)
+            add("three", stop_runtime="other")
+            v.inspect_execution(self.store, self.state)
+            add("four", stop_at=None)
+            v.inspect_execution(self.store, self.state)
+            source = add("five")
+            source.write_bytes(source.read_bytes().replace(b"orca_desktop", b"fake_desktop"))
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(notice.call_count, 4)
+            self.assertEqual(len(self.state["assignment_notified"]), 5)
+            add("six", trigger="unrecognized")
+            v.inspect_execution(self.store, self.state)
+            self.assertEqual(notice.call_count, 5)
+
     def test_new_assignment_gaps_survive_history_and_busy_handoff(self):
         v.catch_up(self.store, "s", self.path)
         self.state["since"] = time.time() - 1800

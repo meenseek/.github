@@ -255,7 +255,22 @@ def observe(state, code, failed, *, repaired=False):
         queue(WATCH, code + "-ok")
         incidents.pop(code, None)
 
-def observe_problems(state, code, keys):
+def assignment_alerts(state, batchable, new):
+    """Keep every gap. Only group a burst while a notified member is still open."""
+    previous = state.pop("assignment_batch", {})
+    old = set(previous.get("keys", ()))
+    now = time.time()
+    arrived = new & batchable
+    continuing = old & batchable
+    if continuing and 0 <= now - previous["since"] < 900:
+        new -= arrived
+        state["assignment_batch"] = dict(since=previous["since"], keys=sorted(continuing | arrived))
+    elif arrived:
+        state["assignment_batch"] = dict(since=now, keys=sorted(arrived))
+    return new
+
+
+def observe_problems(state, code, keys, *, batchable=frozenset()):
     """A shrinking backlog is progress. Only new problems need a new alert."""
     incidents = state.setdefault("incidents", {})
     field = code + "_notified"
@@ -277,6 +292,8 @@ def observe_problems(state, code, keys):
             state[field] = []
             return
     new = set(keys) - set(state.get(field, keys))
+    if code == "assignment":
+        new = assignment_alerts(state, batchable, new if code in incidents else set(keys))
     notice = code
     if code == "compatibility":
         check = state.get(code, {})
@@ -554,11 +571,59 @@ def inspect_sources(module, store, state):
     return bool(problems)
 
 
+def batchable_assignment(db, store, row, data):
+    """Recognize one verified client signature, without assigning its work."""
+    if (data.get("start_kind") != "unknown" or data.get("desktop") or data.get("stop_runtime")
+            or not data.get("intake_at") or not data.get("stop_at")):
+        return False
+    source = db.execute("SELECT * FROM sources WHERE session=?", (row["session"],)).fetchone()
+    if not source or source["parent_session"]:
+        return False
+    try:
+        if not (dt.datetime.fromisoformat(data["started_at"]) <= dt.datetime.fromisoformat(data["intake_at"])
+                <= dt.datetime.fromisoformat(data["stop_at"]) <= dt.datetime.fromisoformat(data["ended_at"])):
+            return False
+        path = Path(source["path"])
+        if not path.is_file() or path.resolve() != path or not any(path.is_relative_to(root) for root in store.source_roots):
+            return False
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size < source["offset"]
+                    or (info.st_dev, info.st_ino) != (source["device"], source["inode"])):
+                return False
+            # Only the first native start in the registered prefix is eligible.
+            # A later append can neither prove nor invalidate that start.
+            limit = min(source["offset"], 1024 * 1024)
+            header = json.loads(stream.readline(limit))
+            meta = header["payload"]
+            if (header["type"] != "session_meta" or meta["id"] != row["session"]
+                    or meta.get("originator") != "orca_desktop" or meta.get("source") != "vscode"
+                    or meta.get("thread_source") != "user" or meta.get("parent_thread_id")):
+                return False
+            while stream.tell() < limit:
+                raw = stream.readline(limit - stream.tell())
+                if not raw.endswith(b"\n"):
+                    return False
+                event = json.loads(raw)
+                start = event["payload"]
+                if event["type"] == "event_msg" and start.get("type") == "task_started":
+                    attr = start["turn_attribution"]
+                    return (event["timestamp"] == data["started_at"] and attr["turn_trigger"] is None
+                            and attr["parent_turn_id"] is None
+                            and start["turn_id"] == attr["turn_id"] == row["id"]
+                            and start["root_turn_id"] == attr["root_turn_id"] == row["id"])
+            return False
+    except ERRORS:
+        return False
+
+
 def inspect_execution(store, state, *, handoff_failed=False):
     # A pulse from another session cannot hide missing lifecycle hooks.
     cutoff = state["since"]
     missing = False
-    unbound, candidates = set(), set()
+    unbound, candidates, batchable = set(), set(), set()
+    notified = set(state.get("assignment_notified", ()))
+    active = set(state.get("assignment_batch", {}).get("keys", ()))
     terminal = dict(quota_rejected=0, exec_response=0, exec_failed=0)
     with store.connection() as db:
         db.execute("BEGIN")
@@ -606,6 +671,8 @@ def inspect_execution(store, state, *, handoff_failed=False):
                             candidates.add(proof)
                             if proof in state.get("reviewed", {}).get("assignment", []):
                                 continue
+                            if (key not in notified or key in active) and batchable_assignment(db, store, row, data):
+                                batchable.add(key)
                     unbound.add(key)
         dangling, unmeasured = False, 0
         for task, raw in db.execute("""SELECT id,data FROM outbox WHERE json_extract(data,'$.binding_released')=1
@@ -630,8 +697,9 @@ def inspect_execution(store, state, *, handoff_failed=False):
         if not unbound:
             # The incident must stay open, but a cleared turn may fail again.
             state["assignment_notified"] = []
+            state.pop("assignment_batch", None)
             return
-    observe_problems(state, "assignment", unbound)
+    observe_problems(state, "assignment", unbound, batchable=batchable)
 
 
 def finish_handoffs(store):
