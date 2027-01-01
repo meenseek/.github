@@ -597,6 +597,49 @@ class HookTests(unittest.TestCase):
         self.assertEqual([r["turn"] for r in store.pending(session)["unbound"]], ["unknown"])
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_retry_crosses_only_verified_generations_with_all_targets(self):
+        module, store = self.recovery_fixture()
+        path = self.f.root / "restarted.jsonl"
+        session = self.payload["session_id"]
+        def event(n, kind, **fields):
+            return h.c.canonical(dict(ordinal=n, timestamp=f"2030-01-01T00:00:{n:02}Z",
+                                      type=kind, payload=fields)) + b"\n"
+        def batch(n, turn):
+            usage = dict.fromkeys(module.TOKEN_KEYS, 0)
+            usage.update(input_tokens=13, total_tokens=13)
+            return (event(n, "event_msg", type="task_started", turn_id=turn, root_turn_id=turn,
+                          turn_attribution=dict(turn_id=turn, root_turn_id=turn,
+                                                turn_trigger="automation_heartbeat_scheduled"))
+                    + event(n+1, "token_usage_record", session_id=session, turn_id=turn,
+                            response_id=turn, usage=usage, turn_token_usage=usage)
+                    + event(n+2, "event_msg", type="task_complete", turn_id=turn))
+        def defer(turn):
+            h.defer_ledger(dict(self.payload, turn_id=turn, transcript_path=str(path)),
+                           source=True, warning="record")
+        prefix = event(0, "session_meta", id=session, originator="Codex Desktop") + batch(1, "a")
+        path.write_bytes(prefix)
+        store.sync(session, path)
+        defer("a")
+        for n, turn in ((4, "b"), (8, "c")):
+            path.rename(path.with_suffix("." + turn))
+            prefix += event(n, "event_msg", type="thread_settings_applied", thread_id=session) + batch(n+1, turn)
+            path.write_bytes(prefix)
+            defer(turn)
+            if turn == "b":
+                store.sync(session, path)
+        ticket = json.loads(self.retries()[0].read_bytes())
+        self.assertEqual(ticket["turns"], ["a", "b", "c"])
+        self.assertEqual(len(ticket["previous_files"]), 2)
+        ticket["previous_files"][0][2] += 1
+        with self.assertRaises(ValueError):
+            h.read_retry_source(store, ticket)
+        with store.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM receipts").fetchone()[0], 2)
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.notify.assert_called_once_with("recovered")
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_replaced_source_and_unattributed_turn_never_announce_completion(self):
         path, store = self.failed_source(turn="unbound")
         old = path.rename(path.with_suffix(".old"))

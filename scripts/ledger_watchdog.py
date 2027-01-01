@@ -42,6 +42,7 @@ NOTICES = {
     "ledger": "원장 접근 실패 · 자동 정산이 지연됩니다. 외장 저장소 연결과 쓰기 상태를 확인해 주세요.",
     "hooks": "훅 설치 확인 필요 · 승인된 원장 설정과 일치하지 않습니다. 설치 및 신뢰 상태를 확인해 주세요.",
     "compatibility": "Codex 호환성 확인 필요 · 앱 또는 실행 신호 점검이 실패했습니다. 로컬 감시 상태를 확인해 주세요.",
+    "compatibility-history": "이전 실행 재검사 · 이전 관측 구간에서 확인이 필요한 기록이 발견됐습니다. 감시기의 이전 실행 내역을 확인해 주세요.",
     "silent": "훅 실행 미확인 · 최근 대화 실행과 훅 신호가 일치하지 않습니다. Codex 훅 상태를 확인해 주세요.",
     "source": "원본 대조 필요 · 수집 누락 또는 원본 변경이 확인되어 해당 기록의 자동 처리를 보류했습니다.",
     "assignment": "업무 연결 확인 필요 · 귀속을 확인할 수 없는 실행이 남아 있습니다. 원래 업무를 확인해 주세요.",
@@ -99,6 +100,8 @@ def queue(folder, code, *, transition=False):
         last = folder / (code + ".sent")
         retry_warning = code in {"record", "hold", "review", "pending"}
         recovery_code = "recovered" if retry_warning else code + "-ok"
+        if code == "compatibility-history":
+            recovery_code = "compatibility-ok"
         recovery = folder / (recovery_code + ".pending")
         # While offline another failure can supersede both the queued warning
         # and its recovery. Never deliver a stale all-clear for an open batch.
@@ -273,12 +276,23 @@ def observe_problems(state, code, keys):
                     os.fsync(fd)
             state[field] = []
             return
+    new = set(keys) - set(state.get(field, keys))
+    notice = code
+    if code == "compatibility":
+        check = state.get(code, {})
+        history = set(check.get("historical_failures", [])) | set(check.get("awaiting_recheck", []))
+        current = (set(keys) - history) | {k for k in keys if check.get("signals", {}).get(k, {}).get("failed")}
+        # A new live failure can share its category with an older open case.
+        new |= current - set(state.get("compatibility_current", current))
+        state["compatibility_current"] = sorted(current)
+        if keys and (new or set(keys)).isdisjoint(current):
+            notice = "compatibility-history"
     if not keys:
         state.pop(field, None)
         observe(state, code, False)
         return
-    if code not in incidents or set(keys) - set(state.get(field, keys)):
-        queue(WATCH, code)
+    if code not in incidents or new:
+        queue(WATCH, notice)
         incidents[code] = time.time()
     state[field] = sorted(keys)
 
@@ -711,7 +725,8 @@ def inspect_compatibility(module, snapshot, state):
             record_ledger_error(state, "compatibility", exc)
             continue
         except ERRORS:
-            problems = ["probe"]
+            # Losing one sample does not resolve previously observed failures.
+            problems = sorted(set(state.get("compatibility_notified", ())) | {"probe_error"})
             state.setdefault("compatibility", {})["problems"] = problems
             return problems
         state["compatibility"] = probe["compatibility"]

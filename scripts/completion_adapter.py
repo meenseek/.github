@@ -479,9 +479,19 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                     raise ValueError("source changed during outage")
                 job["source"] = old["source"] or path
                 if "file" in old:
-                    if "file" in job and (old["file"][:2] != job["file"][:2] or old["file"][2] > job["file"][2]):
-                        raise ValueError("source replaced or truncated during outage")
-                    job.setdefault("file", old["file"])
+                    current = job.setdefault("file", old["file"])
+                    if current[0] != old["file"][0] or current[2] < old["file"][2]:
+                        raise ValueError("source moved or truncated during outage")
+                    # A repeated check adds no evidence about a new file. Keep the
+                    # original ticket restorable even if another file is at its path.
+                    if (current[1] != old["file"][1] and not (set(job["turns"]) - set(old["turns"]))
+                            and not (stop or intake)):
+                        job["file"] = old["file"]
+                    previous_files = list(old.get("previous_files", []))
+                    if job["file"][1] != old["file"][1]:
+                        previous_files.append(old["file"])
+                    if previous_files:
+                        job["previous_files"] = previous_files
                 job["turns"] = list(dict.fromkeys(old["turns"] + job["turns"]))
                 if "intakes" in old:
                     for turn, received in retry_receipts(old, "intakes").items():
@@ -547,12 +557,9 @@ def read_retry_source(store, job):
             raise ValueError("original source unavailable")
         path = row[0]
     info = Path(path).lstat()
-    if ("file" in job and (job["file"][:2] != [info.st_dev, info.st_ino]
-                           or info.st_size < job["file"][2])):
-        raise ValueError("original source changed")
-    # sync validates the allowed root, session header, source identity and append cursor.
-    # A partial event or a batch boundary remains queued until the next activation.
-    result = store.sync(session, path)
+    # Check pins inside the same transaction that authenticates any replacement.
+    files = [*job.get("previous_files", []), job["file"]] if "file" in job else []
+    result = store.sync(session, path, retry_files=files)
     if set(result["issues"]) - {"started_at_installation_cutoff"}:
         raise ValueError("incomplete transcript replay")
     return result["pending_bytes"] or result["through_byte"] < info.st_size

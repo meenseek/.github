@@ -81,6 +81,39 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(health["last_ledger_error"]["type"], "ImportError")
         self.assertNotIn("private", json.dumps(health))
 
+    def test_history_and_current_share_recovery_but_a_new_live_failure_escalates_once(self):
+        state = {"compatibility": {"historical_failures": ["child"], "signals": {}}}
+        for failed in (False, False, True, True):
+            if failed:
+                state["compatibility"]["signals"]["child"] = {"failed": 1}
+            v.observe_problems(state, "compatibility", ["child"])
+            v.deliver(self.root)
+            state = json.loads(json.dumps(state))
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn(v.NOTICES["compatibility-history"], self.post.call_args_list[0].args[0])
+        self.assertIn(v.NOTICES["compatibility"], self.post.call_args_list[1].args[0])
+        v.observe_problems(state, "compatibility", [])
+        self.assertTrue((self.root / "compatibility-ok.pending").exists())
+        state["compatibility"]["signals"] = {}
+        v.observe_problems(state, "compatibility", ["child"])
+        self.assertFalse((self.root / "compatibility-ok.pending").exists())
+
+    def test_probe_exception_does_not_reopen_previously_reported_categories(self):
+        state = {}
+        state["compatibility"] = {"historical_failures": ["probe"]}
+        v.observe_problems(state, "compatibility", ["child", "probe"])
+        v.deliver(self.root)
+        with mock.patch.dict("sys.modules", {"codex_compatibility": mock.Mock()}) as modules:
+            modules["codex_compatibility"].check.side_effect = ValueError("private")
+            for _ in range(2):
+                problems = v.inspect_compatibility(None, None, state)
+                v.observe_problems(state, "compatibility", problems)
+                v.deliver(self.root)
+        v.observe_problems(state, "compatibility", ["child", "probe"])
+        v.deliver(self.root)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(state["compatibility_notified"], ["child", "probe"])
+
     def test_old_backlog_does_not_restart_a_healthy_recent_recovery(self):
         jobs = self.root / "ledger-retry"
         jobs.mkdir()
