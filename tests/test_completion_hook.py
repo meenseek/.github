@@ -239,7 +239,7 @@ class LedgerNotificationTests(unittest.TestCase):
         store.pending.return_value = {"unbound":[]}
         with mock.patch.object(h, "wake_watchdog"), mock.patch.object(h, "measurement_store",
                 return_value=(module,store)), mock.patch.object(h, "replay_source") as replay:
-            replay.return_value = (set(), False)
+            replay.return_value = (set(), set(), set())
             error = h.sqlite3.OperationalError("busy")
             error.sqlite_errorcode = h.sqlite3.SQLITE_BUSY
             with mock.patch.object(h, "measurement_store", side_effect=error):
@@ -251,7 +251,7 @@ class LedgerNotificationTests(unittest.TestCase):
             self.assertFalse(list(folder.glob("*.pending")))
             h.defer_ledger(dict(session_id="quiet"), source=True)
             h.defer_ledger(dict(session_id="blocked"), source=True)
-            replay.side_effect = [ValueError(), (set(),False)]
+            replay.side_effect = [ValueError(), (set(),set(),set())]
             h.recover_ledger()
             self.assertEqual(len(list(directory.glob("*.json"))), 1)
             self.assertEqual(list(folder.glob("*.pending")), [folder/"review.pending"])
@@ -654,7 +654,7 @@ class HookTests(unittest.TestCase):
         path.write_bytes(original + b" " * 32 + b"\n")
         h.recover_ledger()
         self.assertEqual(self.notify.call_count, 3)
-        with mock.patch.object(h, "replay_source", return_value=(set(), False)):
+        with mock.patch.object(h, "replay_source", return_value=(set(), set(), set())):
             h.recover_ledger()
         self.assertFalse(self.retries())
         self.notify.reset_mock()
@@ -700,6 +700,55 @@ class HookTests(unittest.TestCase):
         h.recover_ledger()
         self.assertFalse(self.retries())
         self.assertEqual({r["turn"] for r in store.pending(session)["unbound"]}, {"delivery", "tick"})
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_later_schedule_needs_own_usage_and_stop_during_mixed_recovery(self):
+        path, store = self.failed_source()
+        session = self.payload["session_id"]
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        for turn, trigger, at in (("delivery", "app_tool_send_message", "02"),
+                                  ("later", "automation_heartbeat_scheduled", "03")):
+            extra = json.loads(json.dumps(rows[1:5]).replace("original", turn).replace(
+                '"response"', '"r-' + turn + '"').replace("00:00:01Z", "00:00:" + at + "Z"))
+            extra[0]["payload"].update(root_turn_id=turn, turn_attribution=dict(
+                turn_id=turn, root_turn_id=turn, parent_turn_id="caller" if turn == "delivery" else None,
+                turn_trigger=trigger))
+            rows.extend(extra)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for t in (None, "delivery"):
+            h.defer_ledger(dict(self.payload, turn_id=t, transcript_path=str(path)), source=True)
+        store.sync(session, path)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "original", work=self.f.seed["task_id"], binding="explicit")
+            store._turn(db, session, "later", updates={"status":"running", "ended_at": None})
+        started = h.datetime.fromisoformat("2030-01-01T00:00:03Z").timestamp()
+        with mock.patch.object(h.time, "time", return_value=started + 10), mock.patch.object(
+                store, "pending", side_effect=AssertionError("second read can see a newer schedule")):
+            h.recover_ledger()
+        self.assertTrue(self.retries())
+        self.notify.assert_not_called()
+        with mock.patch.object(h.time, "time", return_value=started + 181):
+            h.recover_ledger()
+        self.notify.assert_called_once_with("review", transition=True)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "later", updates={"status":"completed","ended_at":"2030-01-01T00:00:03Z"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())  # No Stop for the later schedule.
+        with store.connection(write=True) as db:
+            store._turn(db, session, "later", updates={"stop_at": "2030-01-01T00:00:03Z"})
+            db.execute("INSERT INTO receipts SELECT 'other', turn_id, response, usage FROM receipts WHERE turn_id='later'")
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            db.execute("DELETE FROM receipts WHERE session='other'")
+            store._turn(db, session, "later", updates={"intake_at": "2030-01-01T00:00:03Z"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            store._turn(db, session, "later", updates={"intake_at": None})
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual({r["turn"] for r in store.pending(session)["unbound"]}, {"delivery", "later"})
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_batch_limit_neither_opens_nor_reopens_an_attribution_alert(self):

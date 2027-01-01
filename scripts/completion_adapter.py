@@ -573,6 +573,8 @@ def replay_source(store, job):
     restart = store.source_restart(session, job["turns"][0]) if job["turns"] else None
     boundary = None
     explicit = []
+    automatic_ends = []
+    in_flight = set()
     with store.connection() as db:
         db.execute("BEGIN")
         ambiguous = store.ambiguous_usage(db) if job["turns"] else set()
@@ -599,8 +601,10 @@ def replay_source(store, job):
                     and data.get("started_at") and data.get("ended_at")
                     and data.get("status") in {"completed", "interrupted"} and not data.get("intake_at")
                     and not data.get("work_binding") and not data.get("completion_scope")):
-                if datetime.fromisoformat(data["ended_at"]) < datetime.fromisoformat(data["started_at"]):
+                start, end = map(datetime.fromisoformat, (data["started_at"], data["ended_at"]))
+                if not start.tzinfo or not end.tzinfo or end < start:
                     raise UnverifiedTurn(turn)
+                automatic_ends.append(end)
                 exempt.add(turn)
                 if resumed and job.get("session_check"):
                     boundary = datetime.fromisoformat(restart[0])
@@ -609,8 +613,9 @@ def replay_source(store, job):
         manual = bool(explicit) and len(explicit) == len(job["turns"]) and not restart
         if manual:
             boundary = min(start for start, _ in explicit)
-            last = max(end for _, end in explicit)
-        if boundary:
+        ends = automatic_ends + [end for _, end in explicit]
+        last = max(ends) if job.get("session_check") and ends and len(ends) == len(job["turns"]) else None
+        if boundary or last:
             # Keep prior history, including the exact interrupted cursor owner,
             # visible for attribution. This never completes or binds those turns.
             for row in db.execute("""SELECT id,data,EXISTS(SELECT 1 FROM receipts r WHERE
@@ -622,6 +627,21 @@ def replay_source(store, job):
                         or data.get("completion_scope") or not data.get("started_at")):
                     continue
                 started = datetime.fromisoformat(data["started_at"])
+                # A schedule can finish normally between recovery batches. It
+                # was never a failed hook, so require its own real Stop as well.
+                if (last and started.tzinfo and started > last and (session, row["id"]) not in ambiguous
+                        and not data.get("child_inventory_conflict") and not data.get("intake_at")
+                        and store.start_type(data) in ("heartbeat", "cron")):
+                    if (data.get("status") == "running" and not data.get("ended_at")
+                            and 0 <= time.time() - started.timestamp() < 180):
+                        in_flight.add(row["id"])
+                    elif (row["receipt"] and data.get("status") == "completed" and data.get("ended_at")
+                          and data.get("stop_at") and started <= datetime.fromisoformat(data["stop_at"])
+                          <= datetime.fromisoformat(data["ended_at"])):
+                        exempt.add(row["id"])
+                    continue
+                if not boundary:
+                    continue
                 if manual:
                     if (not row["receipt"] or (session, row["id"]) in ambiguous
                             or data.get("child_inventory_conflict") or not started.tzinfo):
@@ -640,7 +660,10 @@ def replay_source(store, job):
                 elif (restart and row["id"] == restart[1] and started < boundary and data.get("child_inventory_conflict")
                       and data.get("status") == "running" and not data.get("ended_at") and not data.get("intake_at")):
                     exempt.add(row["id"])
-    return exempt, bool(boundary)
+        # Use the same database snapshot as the receipt and trigger checks.
+        unbound = {row[0] for row in db.execute(
+            "SELECT id FROM turns WHERE session=? AND work_id IS NULL", (session,))}
+    return exempt, in_flight, unbound
 
 
 def retry_cleanup(observer, job):
@@ -782,25 +805,29 @@ def recover_ledger():
     for session, batch in batches.items():
         owner = c.sha(session.encode())
         try:
-            exempt = set()
+            exempt, in_flight, unbound = set(), set(), None
             for _, _, job in batch:
                 if "source" in job:
-                    exempt, _ = replay_source(store, job)
+                    exempt, in_flight, unbound = replay_source(store, job)
             for _, _, job in batch:
                 if "scope" in job:
                     retry_cleanup((module, store), job)
             # Keep unrelated unassigned history visible without indefinitely replaying
             # an already verified turn. Unknown targets retain the session-wide check.
-            if len(batch) != 1:
-                exempt.clear()  # Never narrow a cleanup or ambiguous retry.
+            if len(batch) != 1 or unbound is None or "scope" in batch[0][2]:
+                # A cleanup can change ownership. Recheck after the handoff.
+                exempt.clear()
+                in_flight.clear()
+                unbound = {row["turn"] for row in store.pending(session)["unbound"]}
             targets = {turn for _, _, job in batch for turn in job["turns"]
                        if "scope" in job or turn not in exempt}
             broad = any(not job["turns"] or job.get("session_check") for _, _, job in batch)
             # A session-wide check still examines every other unowned turn.
             # The verified source targets themselves need no assignment.
-            unresolved = {row["turn"] for row in store.pending(session)["unbound"]
-                          if (broad and row["turn"] not in exempt) or row["turn"] in targets}
-            if unresolved:
+            unresolved = unbound - exempt if broad else unbound & targets
+            if unresolved and unresolved <= in_flight:
+                incomplete.add(owner)
+            elif unresolved:
                 for turn in unresolved:
                     blocked[c.sha(c.canonical([session, "attribution", turn]))] = owner
             else:
