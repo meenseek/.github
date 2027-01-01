@@ -81,6 +81,26 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(health["last_ledger_error"]["type"], "ImportError")
         self.assertNotIn("private", json.dumps(health))
 
+    def test_old_backlog_does_not_restart_a_healthy_recent_recovery(self):
+        jobs = self.root / "ledger-retry"
+        jobs.mkdir()
+        (jobs / "a.json").touch()
+        state = {"waiting_since": {"a": 1000}}
+        status = dict(ActiveState="inactive", Result="success", ExecMainExitTimestamp="@1980")
+        with mock.patch.object(v, "check_timer", return_value="ok"), \
+                mock.patch.object(v, "properties", return_value=status), \
+                mock.patch.object(v.time, "time", return_value=2000):
+            v.check_recovery(state)
+            self.ctl.assert_not_called()
+            self.assertIn("backlog", state["incidents"])
+            status["ExecMainExitTimestamp"] = "@1800"
+            v.check_recovery(state)
+            self.ctl.assert_called_once_with("start", "--no-block", v.SERVICE)
+            status.update(Result="failed", ExecMainExitTimestamp="@1999")
+            v.check_recovery(state)
+            self.assertEqual(self.ctl.call_count, 2)
+            self.assertIn("service", state["incidents"])
+
     def test_service_exception_is_one_incident_and_does_not_hide_overdue_jobs(self):
         folder = self.root / "ledger-retry"
         folder.mkdir()
@@ -551,6 +571,21 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(check(), ["source", "source-ok"])
             self.assertFalse(self.state["nested_pending_since"])
 
+    def test_audit_only_skips_a_verified_fragment(self):
+        v.catch_up(self.store, "s", self.path)
+        with self.store.connection() as db:
+            source = dict(db.execute("SELECT * FROM sources WHERE session='s'").fetchone())
+        raw = b'{"input":"token_usage_record\n'
+        with self.path.open("ab") as stream:
+            stream.write(raw)
+        gap = dict(offset=source["offset"], sha256=v.hashlib.sha256(raw).hexdigest())
+        source.update(offset=self.path.stat().st_size, data=json.dumps(dict(interrupted_tools=[gap])))
+        since = v.dt.datetime.fromtimestamp(0, v.dt.timezone.utc)
+        self.assertFalse(v.receipt_gap(self.store, source, since, self.module.MAX_SCAN))
+        self.path.write_bytes(self.path.read_bytes().replace(raw, b'x' * (len(raw)-1) + b'\n'))
+        with self.assertRaisesRegex(ValueError, 'evidence changed'):
+            v.receipt_gap(self.store, source, since, self.module.MAX_SCAN)
+
     def test_unresolved_gap_survives_visit_to_an_unrelated_healthy_source(self):
         v.catch_up(self.store, "s", self.path)
         other = self.path.with_name("rollout-test-u.jsonl")
@@ -804,6 +839,9 @@ class LedgerTests(unittest.TestCase):
         for kind, intake, issues, expected in (
                 ("cron", None, [], set()), ("resume", None, [], {"assignment"}),
                 ("app_thread", None, [], {"assignment"}),
+                ("app_message", None, [], set()),
+                ("app_message", "manual", [], {"silent", "assignment"}),
+                ("app_message", None, ["receipt_gap_or_reset"], {"silent", "assignment"}),
                 ("goal", None, [], {"assignment"}),
                 ("goal", "manual", [], {"silent", "assignment"}),
                 ("app_thread", "manual", [], {"silent", "assignment"}),

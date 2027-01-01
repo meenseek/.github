@@ -187,7 +187,7 @@ def ctl(*args):
 
 def raw_properties(unit):
     fields = ("FragmentPath,DropInPaths,ActiveState,UnitFileState,Result,NeedDaemonReload,"
-              "LastTriggerUSec,ActiveEnterTimestamp")
+              "LastTriggerUSec,ActiveEnterTimestamp,ExecMainExitTimestamp")
     return dict(line.split("=", 1) for line in ctl("show", "--timestamp=unix", unit, "-p", fields).splitlines() if "=" in line)
 
 
@@ -363,8 +363,14 @@ def receipt_gap(store, source, activated, limit):
             stream.seek(max(stream.tell(), info.st_size - limit))
             stream.readline()
         expected = set()
+        fragments = {g["offset"]: g["sha256"] for g in json.loads(source["data"]).get("interrupted_tools", [])}
         while stream.tell() < info.st_size:
             line = stream.readline(info.st_size - stream.tell())
+            fragment = fragments.get(stream.tell() - len(line))
+            if fragment:
+                if hashlib.sha256(line).hexdigest() != fragment:
+                    raise ValueError("Interrupted tool evidence changed")
+                continue
             if b'token_usage_record' not in line:
                 continue
             row = json.loads(line)
@@ -432,8 +438,14 @@ def inspect_sources(module, store, state):
         try:
             info = path.lstat()
             if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or (info.st_dev, info.st_ino) != (row["device"], row["inode"])):
+                    or info.st_dev != row["device"]):
                 raise ValueError("source identity changed")
+            if info.st_ino != row["inode"]:
+                if row["parent_session"] or info.st_size <= row["offset"]:
+                    raise ValueError("source identity changed")
+                # Let the collector authenticate the old prefix and the new start.
+                changed.append((row["session"], path, None))
+                continue
             data = json.loads(row["data"])
             if info.st_size < module.observed_size(row, data):
                 # The cursor alone cannot prove that the unread tail was restored.
@@ -551,7 +563,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
             if reason and (row["session"], row["id"]) not in ambiguous:
                 terminal[reason] += 1
                 continue
-            automatic = (kind in ("heartbeat", "cron", "resume", "app_thread", "goal") and not data.get("issues")
+            automatic = (kind in ("heartbeat", "cron", "resume", "app_thread", "app_message", "goal") and not data.get("issues")
                          and (row["session"], row["id"]) not in ambiguous
                          and (data.get("status") == "interrupted"
                               or (data.get("status") == "running" and not data.get("ended_at"))
@@ -567,7 +579,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
                     stop = pulse.with_suffix(".stop")
                     missing |= not stop.is_file() or stop.stat().st_mtime < ended - 90
                 if (time.time() - ended > 900 and not row["work_id"]
-                        and not (automatic and kind in ("heartbeat", "cron"))):
+                        and not (automatic and kind in ("heartbeat", "cron", "app_message"))):
                     key = fingerprint(row["session"], row["id"])
                     if (kind in ("manual", "resume") and data.get("status") == "completed"
                             and not data.get("issues") and (row["session"], row["id"]) not in ambiguous
@@ -799,7 +811,11 @@ def check_recovery(state):
             observe(state, "service", True)
             return
         failed = status.get("Result") != "success"
-        if jobs and (failed or now - state["waiting"] > 120) and status["ActiveState"] not in {"active", "activating"}:
+        # A successful recent pass may deliberately retain an unresolved
+        # source. Its age is not evidence that the recovery service stalled.
+        last_exit = int(status.get("ExecMainExitTimestamp", "@0").removeprefix("@") or 0)
+        stalled = jobs and now - state["waiting"] > 120 and not 0 <= now - last_exit < 120
+        if jobs and (failed or stalled) and status["ActiveState"] not in {"active", "activating"}:
             ctl("start", "--no-block", SERVICE)
     except ERRORS:
         failed = True

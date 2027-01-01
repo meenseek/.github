@@ -636,6 +636,72 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.notify.call_count, 3)
 
     @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_source_incident_merges_new_turns_but_not_changed_causes_or_recurrence(self):
+        path, store = self.failed_source(manual=False)
+        session = self.payload["session_id"]
+        original = path.read_bytes()
+        path.write_bytes(original + b"not-json\n")
+        for turn in ("original", "b", "c"):
+            h.defer_ledger(dict(self.payload, turn_id=turn, transcript_path=str(path)),
+                           source=True, warning="record")
+            h.recover_ledger()
+        self.assertEqual(json.loads(self.retries()[0].read_bytes())["turns"], ["original", "b", "c"])
+        self.notify.assert_called_once_with("review", transition=True)
+        with mock.patch.object(store, "sync", side_effect=ValueError("Transcript source identity changed")):
+            h.recover_ledger()
+            h.recover_ledger()
+        self.assertEqual(self.notify.call_count, 2)
+        path.write_bytes(original + b" " * 32 + b"\n")
+        h.recover_ledger()
+        self.assertEqual(self.notify.call_count, 3)
+        with mock.patch.object(h, "replay_source", return_value=(set(), False)):
+            h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.notify.reset_mock()
+        h.defer_ledger(dict(self.payload, turn_id="d", transcript_path=str(path)), source=True, warning="record")
+        h.recover_ledger()
+        self.notify.assert_called_once_with("review", transition=True)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_wrong_session_and_invalid_text_are_distinct_source_incidents(self):
+        path, _ = self.failed_source(manual=False)
+        session = self.payload["session_id"]
+        original = path.read_bytes()
+        wrong = original.replace(session.encode(), b"x" * len(session))
+        self.assertNotEqual(wrong, original)
+        for count, content in enumerate([wrong, original + b"\xff\n"], 1):
+            path.write_bytes(content)
+            for turn in ("a", "b", "c"):
+                h.defer_ledger(dict(self.payload, turn_id=str(count) + turn, transcript_path=str(path)),
+                               source=True, warning="record")
+                h.recover_ledger()
+            self.assertEqual(self.notify.call_count, count)
+        self.assertEqual(len(json.loads(self.retries()[0].read_bytes())["turns"]), 7)
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_app_delivery_and_schedule_exempt_only_their_exact_targets(self):
+        path, store = self.failed_source(turn="delivery", manual=False)
+        session = self.payload["session_id"]
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        more = json.loads(json.dumps(rows[1:]).replace("delivery", "tick").replace('"response"', '"second"'))
+        for start, turn, trigger, parent in ((rows[1], "delivery", "app_tool_send_message", "caller"),
+                                              (more[0], "tick", "automation_heartbeat_scheduled", None)):
+            start["payload"].update(root_turn_id=turn, turn_attribution=dict(
+                turn_id=turn, root_turn_id=turn, parent_turn_id=parent, turn_trigger=trigger))
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows + more))
+        for t in (None, "tick"):
+            h.defer_ledger(dict(self.payload, turn_id=t, transcript_path=str(path)), source=True)
+        with store.connection(write=True) as db:
+            store._turn(db, session, "other", updates={"status": "completed"})
+        h.recover_ledger()
+        self.assertTrue(self.retries())
+        with store.connection(write=True) as db:
+            store._turn(db, session, "other", work=self.f.seed["task_id"], binding="explicit")
+        h.recover_ledger()
+        self.assertFalse(self.retries())
+        self.assertEqual({r["turn"] for r in store.pending(session)["unbound"]}, {"delivery", "tick"})
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
     def test_batch_limit_neither_opens_nor_reopens_an_attribution_alert(self):
         path, store = self.failed_source(turn="unbound")
         module, _ = h.measurement_store()

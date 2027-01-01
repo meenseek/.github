@@ -503,7 +503,9 @@ def defer_ledger(state, answer=None, *, source=False, preparing=False, existing_
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            if warning:
+            # A durable, file-bound source retry gets one diagnosis from the
+            # recovery pass. A transient failure that clears there needs no page.
+            if warning and not (source and warning == "record" and job.get("file")):
                 notify_ledger(warning)
             return True
     except RETRY_ERRORS:
@@ -531,7 +533,11 @@ def retry_receipts(job, field):
     return receipts
 
 
-def replay_source(store, job):
+class SourceReadError(ValueError):
+    """Reading the source failed before individual targets could be checked."""
+
+
+def read_retry_source(store, job):
     session = job["session"]
     path = job["source"]
     if not path:
@@ -549,7 +555,16 @@ def replay_source(store, job):
     result = store.sync(session, path)
     if set(result["issues"]) - {"started_at_installation_cutoff"}:
         raise ValueError("incomplete transcript replay")
-    if result["pending_bytes"] or result["through_byte"] < info.st_size:
+    return result["pending_bytes"] or result["through_byte"] < info.st_size
+
+
+def replay_source(store, job):
+    session = job["session"]
+    try:
+        pending = read_retry_source(store, job)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise SourceReadError(str(exc)) from exc
+    if pending:
         raise ReplayPending()
     if "stops" in job or "intakes" in job:
         store.replay_hook_receipts(session, retry_receipts(job, "stops"), retry_receipts(job, "intakes"))
@@ -576,12 +591,11 @@ def replay_source(store, job):
                 start, end = map(datetime.fromisoformat, (data["started_at"], data["ended_at"]))
                 if start.tzinfo and end.tzinfo and start <= end:
                     explicit.append((start, end))
-            # A completed scheduler run may have no user work item. This is
-            # evidence for this source retry only, never for a cleanup handoff.
-            resumed = (turn == job["turns"][0] and restart and data.get("started_at") == restart[0]
-                       and not data.get("native_trigger"))
+            # Schedules and app deliveries can lack user work. Their receipts
+            # prove collection only, never ownership or cleanup.
+            resumed = turn == job["turns"][0] and restart and data.get("started_at") == restart[0]
             if (row[1] is None and row[2] and (session, turn) not in ambiguous
-                    and (resumed or store.start_type(data) in ("heartbeat", "cron"))
+                    and (resumed or store.start_type(data) in ("heartbeat", "cron", "app_message"))
                     and data.get("started_at") and data.get("ended_at")
                     and data.get("status") in {"completed", "interrupted"} and not data.get("intake_at")
                     and not data.get("work_binding") and not data.get("completion_scope")):
@@ -769,22 +783,23 @@ def recover_ledger():
         owner = c.sha(session.encode())
         try:
             exempt = set()
-            restart = False
             for _, _, job in batch:
                 if "source" in job:
-                    exempt, restart = replay_source(store, job)
+                    exempt, _ = replay_source(store, job)
             for _, _, job in batch:
                 if "scope" in job:
                     retry_cleanup((module, store), job)
             # Keep unrelated unassigned history visible without indefinitely replaying
             # an already verified turn. Unknown targets retain the session-wide check.
             if len(batch) != 1:
-                restart = False  # Never narrow a cleanup or ambiguous retry.
+                exempt.clear()  # Never narrow a cleanup or ambiguous retry.
             targets = {turn for _, _, job in batch for turn in job["turns"]
                        if "scope" in job or turn not in exempt}
             broad = any(not job["turns"] or job.get("session_check") for _, _, job in batch)
+            # A session-wide check still examines every other unowned turn.
+            # The verified source targets themselves need no assignment.
             unresolved = {row["turn"] for row in store.pending(session)["unbound"]
-                          if (broad and not (restart and row["turn"] in exempt)) or row["turn"] in targets}
+                          if (broad and row["turn"] not in exempt) or row["turn"] in targets}
             if unresolved:
                 for turn in unresolved:
                     blocked[c.sha(c.canonical([session, "attribution", turn]))] = owner
@@ -794,7 +809,13 @@ def recover_ledger():
             if isinstance(exc, ReplayPending) or (retryable_lock(exc) and (ROOT / "ledger-watch").is_dir()):
                 incomplete.add(owner)
                 continue
-            # Fingerprint the failing request only. Other retries may join or leave the batch.
+            # An unreadable source blocks every following turn at the same
+            # cursor. Keep every target, but page once for that source failure.
+            if isinstance(exc, SourceReadError):
+                key = [session, "source", job.get("source"), (job.get("file") or [])[:2],
+                       type(exc.__cause__).__name__, str(exc)]
+                blocked[c.sha(c.canonical(key))] = owner
+                continue
             turns = [exc.turn] if isinstance(exc, UnverifiedTurn) else job.get("turns") or [None]
             for turn in turns:
                 key = [session, job.get("scope"), turn, type(exc).__name__, str(exc)]
