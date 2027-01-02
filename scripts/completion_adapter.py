@@ -83,7 +83,7 @@ def protect_records(state, filename, resources, *, observing=False, admitting_re
 def measurement_store(explicit_root=None):
     """Optional installed observer; completion authority stays in this module."""
     operations = Path(__file__).resolve().parents[2] / "operations"
-    if explicit_root is None and not c.has_observation_binding(operations):
+    if explicit_root is None and (c.standalone_runtime(operations) or not c.has_observation_binding(operations)):
         return None
     module = observation_module()
     if explicit_root is not None:
@@ -173,8 +173,21 @@ def notify_ledger(stage, *, transition=False):
 
 def send_ledger_notice(stage, *, transition=False):
     """Use static lock-screen text and a per-login cooldown independent of the ledger."""
-    if not sys.platform.startswith("linux"):
-        return
+    if not sys.platform.startswith("linux") or completion_only_chat():
+        return False
+    # Explicit cleanup uses the source-side CLI, outside the pinned hook process.
+    # A delayed notice must not start the collector or re-enable its recovery timer.
+    ops = Path(__file__).resolve().parents[2] / "operations"
+    if ROOT == ops.parent / ".github/.completion" and (ops / ".state/ledger-runtime.json").exists():
+        try:
+            if c.standalone_runtime(ops):
+                return False
+            module = observation_module()
+            with module.ledger_runtime.locked(ops) as path:
+                if module.completion_only(module.ledger_runtime.load(ops, path)):
+                    return False
+        except (ImportError, AttributeError, KeyError, OSError, TypeError, ValueError):
+            return False
     folder = ROOT / "ledger-watch"
     if folder.is_dir():
         # The deployed Slack relay owns retries. Hook latency excludes network I/O.
@@ -793,6 +806,8 @@ def review_incidents(directory, blocked, *, incomplete=(), single_session=False)
 
 def recover_ledger():
     """One bounded pass. The timer and foreground hooks can overlap without losing a new request."""
+    if completion_only_chat():
+        return
     directory = ROOT / "ledger-retry"
     if not directory.is_dir():
         return
@@ -1162,14 +1177,23 @@ def waiting_ready_to_close(state, filename, cwd):
     return not answer["failures"]
 
 
+def completion_only_chat():
+    runtime = sys.modules.get("ledger_runtime")
+    active = getattr(runtime, "ACTIVE", None)
+    return active is not None and (active.subject.get("observation_mode") == "off" or
+        set(active.hooks["hooks"]) == {"SessionStart", "UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse"})
+
+
 def _hook(payload, root=ROOT, measurement_root=None):
-    measured = measurement_event(payload, measurement_root) if measurement_root is not None or root == ROOT else {}
+    quiet = root == ROOT and measurement_root is None and completion_only_chat()
+    measured = (measurement_event(payload, measurement_root)
+                if not quiet and (measurement_root is not None or root == ROOT) else {})
     closed = measured.pop("_closed_turn", False)
     reminder = measured.pop("_binding_reminder", None)
     claim = measured.pop("_claim_reminder", None)
     event = payload.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit", "Stop"}: return measured
-    if root == ROOT and measurement_root is None:
+    if root == ROOT and measurement_root is None and not quiet:
         warning = watch_signal(payload["session_id"], event)
         if warning:
             measured["systemMessage"] = (measured.get("systemMessage", "") + " " + warning).strip()
@@ -1195,7 +1219,9 @@ def _hook(payload, root=ROOT, measurement_root=None):
     # A completion pointer can belong to a different task. Preserve its
     # verdict, but never use it to infer this turn's assignment.
     has_pointer = filename.exists()
-    if not has_pointer and closed:
+    # In standalone mode the explicit complete/release command owns the
+    # decision. A session pointer cannot establish the purpose of a new turn.
+    if quiet or (not has_pointer and closed):
         return measured
     if has_pointer:
         reminder = None  # A bound task's review follows the existing scope.
@@ -1231,6 +1257,8 @@ def stop_result(payload, filename, cwd, measurement_root):
             raise c.CompletionError("검사 통과 후 임시 기록 삭제가 미완료입니다. 현재 task/request와 pointer SHA로 " + command + "를 재실행하세요")
         if state["outcome"] in {"waiting", "blocked", "cancelled"}:
             c.control_reference(state.get("status_basis"))
+            if measurement_root is None and completion_only_chat():
+                return {}
             if not payload.get("stop_hook_active") and waiting_observer_recovery(state):
                 reason = "검토할 GitHub 관측기가 준비됐습니다. 같은 작업에 recover-github-observer를 적용하고 남은 정리를 확인하세요."
                 if same_work_turn(payload, state["task_id"], measurement_root):

@@ -21,6 +21,31 @@ spec = importlib.util.spec_from_file_location("hook", SCRIPT)
 h = importlib.util.module_from_spec(spec); spec.loader.exec_module(h)
 
 
+class PausedObserverTests(unittest.TestCase):
+    def test_standalone_cleanup_uses_no_optional_store_or_retries(self):
+        with mock.patch.object(h.c, "standalone_runtime", return_value=True), \
+                mock.patch.object(h, "observation_module", side_effect=AssertionError), \
+                mock.patch.object(h, "defer_ledger", side_effect=AssertionError):
+            for preparing in (True, False):
+                self.assertIsNone(h.measurement_cleanup({}, {}, preparing=preparing, binding_path=h.ROOT / "sample.json"))
+
+
+    def test_paused_recovery_preserves_source_job_without_opening_store_or_sending(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(h, "ROOT", Path(tmp)), \
+                mock.patch.object(h, "completion_only_chat", return_value=True), \
+                mock.patch.object(h, "measurement_store", side_effect=AssertionError("opened observer")), \
+                mock.patch.object(h, "wake_watchdog", side_effect=AssertionError("started collector")):
+            directory = Path(tmp) / "ledger-retry"
+            directory.mkdir(mode=0o700)
+            job = directory / "old.json"
+            raw = b'{"session":"example","source":"held"}'
+            job.write_bytes(raw)
+            job.chmod(0o600)
+            h.recover_ledger()
+            self.assertEqual(job.read_bytes(), raw)
+            self.assertFalse(h.send_ledger_notice("record"))
+
+
 class LedgerNotificationTests(unittest.TestCase):
     def test_partial_session_does_not_hide_recurrence_in_another_session(self):
         a, b = (h.c.sha(key) for key in (b"a", b"b"))

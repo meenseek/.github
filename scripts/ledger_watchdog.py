@@ -912,6 +912,23 @@ def check_recovery(state):
 
 
 def run():
+    # A stale timer or direct invocation cannot re-enable a paused collector.
+    if not (OPS / ".state/ledger-runtime.json").is_file():
+        return
+    sys.path.insert(0, str(OPS))
+    try:
+        import ledger_runtime
+        with ledger_runtime.locked(OPS) as path:
+            image = ledger_runtime.load(OPS, path)
+            root = image.subject.get("observation_root")
+            if not root or ledger_runtime.standalone(OPS) or not (Path(root) / "enabled.json").is_file():
+                return
+            run_enabled()
+    finally:
+        sys.path.pop(0)
+
+
+def run_enabled():
     private(ROOT)
     private(WATCH)
     with (WATCH / "checking.lock").open("a") as lock:

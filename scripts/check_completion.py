@@ -69,9 +69,25 @@ def improvement_observer():
     return module
 
 
+def standalone_runtime(operations):
+    """A reviewed standalone installation has no observer or marker dependency."""
+    if not (operations / ".state/ledger-runtime.json").is_file():
+        return None
+    loader = getattr(sys.modules.get("ledger_runtime"), "ACTIVE", None)
+    if loader is not None and loader.root == operations:
+        runtime = sys.modules["ledger_runtime"]
+    else:
+        spec = importlib.util.spec_from_file_location("completion_runtime", operations / "ledger_runtime.py")
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+    return runtime if getattr(runtime, "standalone", lambda root: False)(operations) else None
+
+
 def has_observation_binding(operations):
     """Avoid loading a sibling checkout unless the user has enabled observation."""
     state = operations / ".state"
+    if (state / "ledger-runtime.json").is_file():
+        return True
     try:
         (state / "observation-location").lstat()
     except FileNotFoundError:
@@ -80,6 +96,28 @@ def has_observation_binding(operations):
         return (state / "llm-work/enabled.json").is_file()
     # The owner validates the selection, including an unavailable local store.
     return True
+
+
+def verify_product_scope(scope):
+    # Only explicit Factory declarations select this check. Do not infer the
+    # producer from a session, a previous outcome or a directory search.
+    relevant = {"factory_review", "factory_retrospective", "episode_id"}
+    if not any(item["path"][0] in relevant for check in scope["checks"] if check["kind"] == "evidence"
+               for item in check["target"].get("assertions", []) if item["path"]):
+        return
+    operations = Path(__file__).resolve().parents[2] / "operations"
+    if standalone_runtime(operations) is None:
+        return
+    spec = importlib.util.spec_from_file_location("factory_checks", operations / "ledger_observer.py")
+    module = importlib.util.module_from_spec(spec)
+    module._FACTORY_ONLY = True
+    previous = sys.path[:]
+    try:
+        sys.path.insert(0, str(operations))
+        spec.loader.exec_module(module)
+        module.verify_factory_scope(scope)
+    finally:
+        sys.path[:] = previous
 
 
 def observe_installation_update(checks, expectations, repositories, preserved):
@@ -129,6 +167,11 @@ def observe_installation_update(checks, expectations, repositories, preserved):
     if not affected:
         return None
 
+    runtime = standalone_runtime(operations)
+    if runtime is not None:
+        runtime.verify_standalone(operations)
+        verify_active_sources(affected)
+        return {"affected_sources": sorted(affected), "installation_current": True}
     spec = importlib.util.spec_from_file_location("completion_observation_owner", operations / "llm_work.py")
     module = importlib.util.module_from_spec(spec)
     saved_path = sys.path[:]
@@ -2276,6 +2319,10 @@ def _check_scope(scope_ref, result_path, *, task_id=None, request_digest=None, r
                 label = "source" if definition["kind"] == "git_source" else definition["kind"]
                 failures.append({"id": key, "reason": "final " + label + " observation: " + failure})
     if not stopped and not failures:
+        try:
+            verify_product_scope(scope)
+        except (OSError, ValueError, ImportError, KeyError, TypeError) as exc:
+            failures.append({"id": "product", "reason": str(exc)})
         try:
             installation = observe_installation_update(checks, result["checks"], scope["baseline"]["repositories"], preserved)
             if installation is not None:

@@ -23,6 +23,17 @@ class WatchdogTests(unittest.TestCase):
         self.post = self.enterContext(mock.patch.object(v, "post", return_value=True))
         self.ctl = self.enterContext(mock.patch.object(v, "ctl", return_value=""))
 
+    def test_disabled_watchdog_is_inert_even_if_invoked_directly(self):
+        v.run()
+        (self.root / ".state").mkdir()
+        (self.root / ".state/ledger-runtime.json").touch()
+        runtime = mock.MagicMock(standalone=lambda root: True)
+        with mock.patch.dict("sys.modules", ledger_runtime=runtime):
+            v.run()
+        self.ctl.assert_not_called()
+        self.post.assert_not_called()
+        self.assertFalse((self.root / "health.json").exists())
+
     def test_repair_requires_both_reviewed_units_and_positive_readback(self):
         with mock.patch.object(v, "unit_ok", side_effect=[True, False]), \
                 mock.patch.object(v, "raw_properties", return_value={}):
@@ -72,8 +83,8 @@ class WatchdogTests(unittest.TestCase):
     def test_observer_exception_does_not_disable_delivery(self):
         with mock.patch.object(v, "check_recovery"), mock.patch.object(v, "endpoint"), \
                 mock.patch.object(v, "observer", side_effect=ImportError("private")), mock.patch.object(v, "check_watch"):
-            v.run()
-            v.run()
+            v.run_enabled()
+            v.run_enabled()
         self.post.assert_called_once()
         self.assertNotIn("private", self.post.call_args.args[0])
         self.assertIn("원장 접근 실패", self.post.call_args.args[0])
