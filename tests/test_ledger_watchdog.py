@@ -724,7 +724,7 @@ class LedgerTests(unittest.TestCase):
         self.path.write_bytes(b"substitute")
         self.assertTrue(v.inspect_sources(self.module, self.store, self.state))
 
-    def test_quota_is_separate_from_verified_and_late_tool_restores_incidents(self):
+    def write_cron_rejection(self):
         at = self.module.stamp()
         attr = dict(turn_id="t", root_turn_id="t", turn_trigger="automation_cron_scheduled")
         rows = [("session_meta", dict(id="s", originator="Codex Desktop")),
@@ -734,6 +734,9 @@ class LedgerTests(unittest.TestCase):
                                    error={"codex_error_info":"usage_limit_exceeded"}))]
         self.path.write_text("".join(json.dumps(dict(type=k,timestamp=at,payload=p)) + "\n" for k,p in rows))
         self.store.sync("s", self.path)
+
+    def test_quota_is_separate_from_verified_and_late_tool_restores_incidents(self):
+        self.write_cron_rejection()
         with mock.patch.object(v.time, "time", return_value=time.time() + 1200):
             v.inspect_execution(self.store, self.state)
             self.assertEqual(self.state["quota_rejected"], 1)
@@ -743,6 +746,47 @@ class LedgerTests(unittest.TestCase):
             v.inspect_execution(self.store, self.state)
             self.assertEqual(self.state["quota_rejected"], 0)
             self.assertEqual(set(self.state["incidents"]), {"silent","assignment"})
+
+    def test_proven_cron_rejection_survives_source_expiry_until_late_tool(self):
+        self.write_cron_rejection()
+        with mock.patch.object(v.time, "time", return_value=time.time() + 1200):
+            v.inspect_execution(self.store, self.state)
+            state = json.loads(json.dumps(self.state))
+            self.path.unlink()
+            for _ in range(2):
+                v.inspect_execution(self.store, state)
+                self.assertFalse(state["incidents"])
+                self.assertEqual(state["quota_rejected"], 0)
+            with self.store.connection(write=True) as db:
+                db.execute("INSERT INTO tool_events VALUES ('s','t','call','{}')")
+            v.inspect_execution(self.store, state)
+            self.assertEqual(set(state["incidents"]), {"silent", "assignment"})
+            self.assertFalse(state["cron_rejections"])
+
+    def test_expired_cron_requires_prior_verdict_and_unchanged_evidence(self):
+        self.write_cron_rejection()
+        with mock.patch.object(v.time, "time", return_value=time.time() + 1200):
+            v.inspect_execution(self.store, self.state)
+            self.path.unlink()
+            unseen = {"since": self.state["since"]}
+            v.inspect_execution(self.store, unseen)
+            self.assertIn("assignment", unseen["incidents"])
+            with self.store.connection(write=True) as db:
+                db.execute("UPDATE sources SET inode=inode+1 WHERE session='s'")
+            v.inspect_execution(self.store, self.state)
+            self.assertIn("assignment", self.state["incidents"])
+            self.assertFalse(self.state["cron_rejections"])
+
+    def test_changed_cron_file_invalidates_prior_verdict_even_if_removed_again(self):
+        self.write_cron_rejection()
+        with mock.patch.object(v.time, "time", return_value=time.time() + 1200):
+            v.inspect_execution(self.store, self.state)
+            self.path.write_text("changed")
+            v.inspect_execution(self.store, self.state)
+            self.path.unlink()
+            v.inspect_execution(self.store, self.state)
+            self.assertIn("assignment", self.state["incidents"])
+            self.assertFalse(self.state["cron_rejections"])
 
     def test_missed_hook_uses_execution_not_idle_time(self):
         v.inspect_execution(self.store, self.state)

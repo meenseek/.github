@@ -617,6 +617,32 @@ def batchable_assignment(db, store, row, data):
         return False
 
 
+def cron_rejection(db, row, verified, previous):
+    """Retain a proven pre-response rejection only while the original file is gone."""
+    session = row["session"]
+    source = db.execute("SELECT * FROM sources WHERE session=?", (session,)).fetchone()
+    if not source:
+        return None
+    proof = fingerprint(dict(row), dict(source))
+    if verified:
+        return proof
+    if proof not in previous:
+        return None
+    path = Path(source["path"])
+    try:
+        if path.resolve() != path:
+            return None
+        path.lstat()
+    except FileNotFoundError:
+        # The original verdict required an entire single-run session with no activity.
+        if not (db.execute("SELECT 1 FROM receipts WHERE session=? LIMIT 1", (session,)).fetchone()
+                or db.execute("SELECT 1 FROM tool_events WHERE session=? LIMIT 1", (session,)).fetchone()):
+            return proof
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 def inspect_execution(store, state, *, handoff_failed=False):
     # A pulse from another session cannot hide missing lifecycle hooks.
     cutoff = state["since"]
@@ -624,6 +650,8 @@ def inspect_execution(store, state, *, handoff_failed=False):
     unbound, candidates, batchable = set(), set(), set()
     notified = set(state.get("assignment_notified", ()))
     active = set(state.get("assignment_batch", {}).get("keys", ()))
+    previous = set(state.get("cron_rejections", ()))
+    rejections = set()
     terminal = dict(quota_rejected=0, exec_response=0, exec_failed=0)
     with store.connection() as db:
         db.execute("BEGIN")
@@ -639,6 +667,12 @@ def inspect_execution(store, state, *, handoff_failed=False):
             # Automatic starts have no submit. They still require their own usage and Stop.
             kind = store.start_type(data)
             reason = store.terminal_observation(db, row, data)
+            if kind == "cron" and (row["session"], row["id"]) not in ambiguous and (reason or previous):
+                proof = cron_rejection(db, row, reason == "quota_rejected", previous)
+                if proof:
+                    rejections.add(proof)
+                    if not reason:
+                        continue
             if reason and (row["session"], row["id"]) not in ambiguous:
                 terminal[reason] += 1
                 continue
@@ -684,7 +718,7 @@ def inspect_execution(store, state, *, handoff_failed=False):
                 unmeasured += 1
             else:
                 dangling = True
-    state.update(terminal, cleanup_unmeasured=unmeasured)
+    state.update(terminal, cleanup_unmeasured=unmeasured, cron_rejections=sorted(rejections))
     retain_reviews(state, "assignment", candidates)
     observe(state, "silent", missing)
     if dangling:
