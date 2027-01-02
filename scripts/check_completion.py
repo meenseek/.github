@@ -27,7 +27,7 @@ import sys
 from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler, HTTPSHandler
 
 
@@ -213,9 +213,16 @@ def digest(value):
 
 def validate_ref_observer(kind, value):
     ref = text(value)
-    if ref.startswith("refs/heads/") or (kind == "ref_absent" and ref == "refs/stash"):
+    if kind == "ref_absent" and ref == "refs/stash":
         return ref
-    raise CompletionError("only exact branch refs and local refs/stash are supported")
+    if not ref.startswith("refs/heads/"):
+        raise CompletionError("only exact branch refs and local refs/stash are supported")
+    if kind == "remote_ref_absent":
+        name = ref.removeprefix("refs/heads/")
+        if (not re.fullmatch(r"[^\W_][\w./-]*", name) or ".." in name or name.endswith(".")
+                or any(not part or part.startswith(".") or part.endswith(".lock") for part in name.split("/"))):
+            raise CompletionError("invalid exact branch ref")
+    return ref
 
 
 def path(value):
@@ -643,8 +650,7 @@ def github_read_batch():
 def remote_ref(repo, remote, ref, binding, *, github_reader=github_ref_read):
     if remote_identity(repo, remote) != binding:
         raise CompletionError("approved repository or remote identity changed")
-    if not re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*", text(ref)) or ".." in ref:
-        raise CompletionError("invalid exact branch ref")
+    validate_ref_observer("remote_ref_absent", ref)
     if binding["kind"] == "local":
         values = git(binding["url"], "for-each-ref", "--format=%(refname) %(objectname)", ref).decode().splitlines()
         return next((line.split()[1] for line in values if line.split()[0] == ref), None)
@@ -652,7 +658,7 @@ def remote_ref(repo, remote, ref, binding, *, github_reader=github_ref_read):
     executable = github_observer()
     if not executable:
         raise CompletionError("GitHub observer unavailable")
-    endpoint = "repos/" + binding["repository"] + "/git/matching-refs/heads/" + ref[len("refs/heads/"):]
+    endpoint = "repos/" + binding["repository"] + "/git/matching-refs/heads/" + quote(ref.removeprefix("refs/heads/"))
     values = github_reader(executable, endpoint)
     if not isinstance(values, list):
         raise CompletionError("GitHub ref observation malformed")
@@ -1915,7 +1921,7 @@ def observe(check, expected, *, preserved=None, owners=(), recovery=None, record
                 remote = text(target.get("remote"))
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", remote):
                     raise CompletionError("invalid named remote")
-                if remote_ref(target["repository"], remote, ref, target.get("remote_binding")):
+                if remote_ref(target["repository"], remote, ref, target.get("remote_binding"), github_reader=github_reader):
                     raise CompletionError("owned remote branch remains")
             elif ref == "refs/stash":
                 current = git(target["repository"], "for-each-ref", "--format=%(refname)", ref).decode().splitlines()

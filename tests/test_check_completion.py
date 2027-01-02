@@ -1012,6 +1012,29 @@ class CompletionTests(unittest.TestCase):
                 with self.assertRaisesRegex(c.CompletionError, "only exact branch refs"):
                     c.prepare(seed)
 
+    def test_remote_branch_admission_and_exact_encoded_lookup(self):
+        self.git("remote", "set-url", "origin", "https://github.com/fixture/completion.git")
+        ref = "refs/heads/fix/조사/restore"
+        self.seed["checks"].append({
+            "id": "topic", "category": "git_resources", "kind": "remote_ref_absent",
+            "target": {"repository": str(self.repo), "remote": "origin", "ref": ref},
+        })
+        self.reset_categories()
+        with mock.patch.object(c, "github_observer", return_value=sys.executable):
+            check = c.prepare(self.seed)["checks"][-1]
+            reader = mock.Mock(return_value=[{"ref": ref + "-extra", "object": {"sha": "a" * 40}}])
+            self.assertTrue(c.observe(check, {}, github_reader=reader)["absent"])
+            reader.assert_called_once_with(
+                sys.executable, "repos/fixture/completion/git/matching-refs/heads/fix/%EC%A1%B0%EC%82%AC/restore"
+            )
+            reader.return_value.append({"ref": ref, "object": {"sha": "b" * 40}})
+            with self.assertRaisesRegex(c.CompletionError, "owned remote branch remains"):
+                c.observe(check, {}, github_reader=reader)
+            for bad in ("", "x?query", "x#fragment", "x/%2f", "x/../y", "x//y", "x/.y", "x.lock", "x/"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(c.CompletionError, "invalid exact branch ref"):
+                    self.seed["checks"][-1]["target"]["ref"] = "refs/heads/" + bad
+                    c.prepare(self.seed)
+
     def test_remote_branch_absence_is_current_and_does_not_delete(self):
         self.git("push", "origin", "main:refs/heads/feature-task")
         definition = {"kind": "remote_ref_absent", "target": {"repository": str(self.repo), "remote": "origin", "ref": "refs/heads/feature-task", "remote_binding": c.remote_identity(str(self.repo), "origin")}}
