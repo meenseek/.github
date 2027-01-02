@@ -1019,8 +1019,6 @@ class HookTests(unittest.TestCase):
         update(started_at="2030-01-01T00:00:00Z")
         self.assertNotIn("decision", stop())
         update(intake_at="2030-01-01T00:00:00Z")
-        self.assertEqual(stop()["decision"], "block")
-        self.assertIn("current", stop()["reason"])
         self.assertNotIn("decision", stop(stop_hook_active=True))
         self.assertNotIn("decision", stop(turn_id="another"))
         with mock.patch.object(h, "desktop_workspace", return_value=False):
@@ -1030,12 +1028,117 @@ class HookTests(unittest.TestCase):
         update(native_trigger=None, issues=["parent_work_conflict"])
         self.assertNotIn("decision", stop())
         update(issues=[])
+        result = stop()
+        self.assertEqual(result["decision"], "block")
+        self.assertIn("current", result["reason"])
+        self.assertNotIn("decision", stop())
         with store.connection(write=True) as db:
             store._turn(db, session, "child", parent="parent", updates={
                 "intake_at": "2030-01-01T00:00:00Z", "started_at": "2030-01-01T00:00:00Z"})
         self.assertNotIn("decision", stop(turn_id="child"))
         self.arm_bind(finalize=False)
         self.assertIn("work observations", stop()["reason"])
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_stop_preserves_scope_and_reminds_once_per_unassigned_turn(self):
+        self.arm_bind(finalize=False)
+        _, store = self.recovery_fixture()
+        session = self.payload["session_id"]
+        observed = self.f.root / "observations"
+
+        def stop(turn, **changes):
+            return h.hook(dict(self.payload, turn_id=turn, **changes), self.root, observed)
+
+        with store.connection(write=True) as db:
+            for turn in ("during", "held", "waiting", "later"):
+                store._turn(db, session, turn, updates={"started_at": "2030-01-01T00:00:00Z",
+                                                      "intake_at": "2030-01-01T00:00:00Z"})
+        working = stop("during")
+        self.assertIn('"turn": "during"', working["reason"])
+        self.assertIn("work observations", working["reason"])
+        self.assertNotIn('"turn": "during"', stop("during")["reason"])
+        for status, turn in (("blocked", "held"), ("waiting", "waiting")):
+            if status == "waiting":
+                self.call("outcome", "--status", "working", *self.basis())
+            self.call("outcome", "--status", status, *self.basis())
+            before = self.state.read_bytes()
+            result = stop(turn)
+            self.assertEqual(result["decision"], "block")
+            self.assertIn('"turn": "' + turn + '"', result["reason"])
+            self.assertIn(status, result["systemMessage"])
+            self.assertNotIn("decision", stop(turn))
+            self.assertNotIn("decision", stop(turn, stop_hook_active=True))
+            self.assertNotIn("decision", stop("original"))
+            self.assertEqual(before, self.state.read_bytes())
+        self.assertNotIn("decision", stop("later", stop_hook_active=True))
+        self.assertEqual(stop("later")["decision"], "block")
+        with store.connection() as db:
+            jobs = dict(db.execute("SELECT id,work_id FROM turns WHERE session=?", (session,)))
+        self.assertEqual(jobs.pop("original"), self.f.seed["task_id"])
+        self.assertEqual(jobs, dict.fromkeys(("during", "held", "waiting", "later")))
+        self.send_notice.assert_not_called()
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_stop_rechecks_assignment_before_reminding_for_another_scope(self):
+        self.arm_bind(finalize=False)
+        self.call("outcome", "--status", "blocked", *self.basis())
+        _, store = self.recovery_fixture()
+        session = self.payload["session_id"]
+        with store.connection(write=True) as db:
+            store._turn(db, session, "side", updates={"started_at": "2030-01-01T00:00:00Z",
+                                                     "intake_at": "2030-01-01T00:00:00Z"})
+        original = h.stop_result
+
+        def concurrent_bind(*args):
+            store.bind("unrelated", session, "side", dict(objective="other", category="review",
+                       scope="profile", criterion="separate", owner_ref="side", read_only=True))
+            return original(*args)
+
+        with mock.patch.object(h, "stop_result", side_effect=concurrent_bind):
+            result = h.hook(dict(self.payload, turn_id="side"), self.root, self.f.root / "observations")
+        self.assertNotIn("decision", result)
+        self.assertIn("blocked", result["systemMessage"])
+        with store.connection() as db:
+            row = db.execute("SELECT work_id,data FROM turns WHERE session=? AND id='side'", (session,)).fetchone()
+        self.assertEqual(row["work_id"], "unrelated")
+        self.assertNotIn("binding_reminded", json.loads(row["data"]))
+
+    @unittest.skipUnless(HAS_COLLECTOR, "Requires the separately installed operations collector")
+    def test_stop_retries_only_an_early_reminder_lock_without_replaying_stop(self):
+        self.arm_bind(finalize=False)
+        self.call("outcome", "--status", "blocked", *self.basis())
+        _, store = self.recovery_fixture()
+        payload = dict(self.payload, turn_id="side")
+        with store.connection(write=True) as db:
+            store._turn(db, payload["session_id"], "side", updates={
+                "started_at": "2030-01-01T00:00:00Z", "intake_at": "2030-01-01T00:00:00Z"})
+        busy = h.sqlite3.OperationalError("private")
+        busy.sqlite_errorcode = h.sqlite3.SQLITE_BUSY | 0x100
+        io_error = h.sqlite3.OperationalError("private")
+        io_error.sqlite_errorcode = h.sqlite3.SQLITE_IOERR
+        original = h.unbound_intake
+        for errors, calls, success in (([io_error], 1, False), ([busy, busy], 2, False), ([busy], 2, True)):
+            def check(*args, **kwargs):
+                if kwargs.get("claim") and errors:
+                    raise errors.pop(0)
+                return original(*args, **kwargs)
+
+            with mock.patch.object(h, "unbound_intake", side_effect=check) as intake:
+                result = h.hook(payload, self.root, self.f.root / "observations")
+            self.assertEqual(intake.call_count, calls + 1)
+            self.assertEqual(result.get("decision") == "block", success)
+            self.assertIn("blocked", result["systemMessage"])
+            self.assertNotIn("private", json.dumps(result))
+            if success:
+                self.assertIn('"turn": "side"', result["reason"])
+            else:
+                self.assertIn("기록하지 못했습니다", result["systemMessage"])
+        for started in (None, h.time.monotonic() - 6):
+            with mock.patch.object(h, "unbound_intake", side_effect=busy) as intake:
+                with self.assertRaises(h.sqlite3.OperationalError):
+                    h.claim_reminder(store, payload, started)
+                self.assertEqual(intake.call_count, 1)
+        self.send_notice.assert_not_called()
 
     def test_measurement_store_uses_selected_owner_without_archive(self):
         owner = self.f.root / "operations"

@@ -257,16 +257,23 @@ def binding_reminder(payload):
             "다른 업무에 추정 연결하지 마세요. 원장 접근이 불가능하면 보류 사유를 알리세요.")
 
 
-def unbound_intake(store, payload):
-    with store.connection() as db:
+def unbound_intake(store, payload, *, claim=False):
+    # Only claim an eligible Desktop reminder, never a link to the open task.
+    session, turn = payload["session_id"], payload["turn_id"]
+    with store.connection(write=claim) as db:
         row = db.execute("""SELECT * FROM turns WHERE session=? AND id=? AND work_id IS NULL""",
-                         (payload["session_id"], payload["turn_id"])).fetchone()
-    if not row or row["parent_session"] is not None:
-        return False
-    data = json.loads(row["data"])
-    return bool(data.get("intake_at") and data.get("started_at")
-                and not data.get("native_trigger") and not data.get("work_binding")
-                and not data.get("completion_scope") and not data.get("issues"))
+                         (session, turn)).fetchone()
+        if not row or row["parent_session"] is not None:
+            return False
+        data = json.loads(row["data"])
+        if (not data.get("intake_at") or not data.get("started_at") or data.get("native_trigger")
+                or data.get("work_binding") or data.get("completion_scope") or data.get("issues")):
+            return False
+        if claim:
+            if data.get("binding_reminded"):
+                return False
+            store._turn(db, session, turn, updates={"binding_reminded": True})
+        return True
 
 
 def retryable_lock(exc):
@@ -274,7 +281,18 @@ def retryable_lock(exc):
             and (getattr(exc, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
 
 
-def record_event(payload, explicit_root, received):
+def claim_reminder(store, payload, started):
+    try:
+        return unbound_intake(store, payload, claim=True)
+    except sqlite3.OperationalError as exc:
+        # Share one retry with event recording. Recheck assignment on a
+        # fresh connection without consuming the Stop event again.
+        if started is None or not retryable_lock(exc) or time.monotonic() - started > 5:
+            raise
+        return unbound_intake(store, payload, claim=True)
+
+
+def record_event(payload, explicit_root, received, started=None):
     bound = measurement_store(explicit_root)
     if not bound:
         return {}
@@ -286,7 +304,7 @@ def record_event(payload, explicit_root, received):
         # Private observation, consumed here before constructing host output.
         measured["_closed_turn"] = closed_turn(store, payload)
         if not measured["_closed_turn"] and unbound_intake(store, payload):
-            measured["_binding_reminder"] = binding_reminder(payload)
+            measured["_claim_reminder"] = lambda: claim_reminder(store, payload, started)
     return measured
 
 
@@ -296,7 +314,7 @@ def measurement_event(payload, explicit_root=None):
     received = datetime.now(timezone.utc).isoformat()
     try:
         try:
-            return record_event(payload, explicit_root, received)
+            return record_event(payload, explicit_root, received, started)
         except sqlite3.OperationalError as exc:
             # Only the live hook can supply the intake and Stop evidence. Give
             # brief contention one new connection before deferring transcript work.
@@ -1148,6 +1166,7 @@ def _hook(payload, root=ROOT, measurement_root=None):
     measured = measurement_event(payload, measurement_root) if measurement_root is not None or root == ROOT else {}
     closed = measured.pop("_closed_turn", False)
     reminder = measured.pop("_binding_reminder", None)
+    claim = measured.pop("_claim_reminder", None)
     event = payload.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit", "Stop"}: return measured
     if root == ROOT and measurement_root is None:
@@ -1173,15 +1192,28 @@ def _hook(payload, root=ROOT, measurement_root=None):
             except (c.CompletionError, OSError, ValueError, TypeError, KeyError) as exc:
                 context += "\n기존 목표 연결 미확인: " + str(exc)[:1000] + ". 이 오류로 다른 독립 작업의 승인 상태를 추정하지 마세요."
         return {**measured, "hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
-    if not filename.exists():
-        if closed:
-            return measured
-        if reminder:
-            if not payload.get("stop_hook_active"):
-                return {**measured, "decision": "block", "reason": reminder}
+    # A completion pointer can belong to a different task. Preserve its
+    # verdict, but never use it to infer this turn's assignment.
+    has_pointer = filename.exists()
+    if not has_pointer and closed:
+        return measured
+    if has_pointer:
+        reminder = None  # A bound task's review follows the existing scope.
+    if claim is not None:
+        reminder = binding_reminder(payload)
+    result = stop_result(payload, filename, cwd, measurement_root) if has_pointer or not reminder else {}
+    if reminder:
+        if payload.get("stop_hook_active"):
             message = "현재 실행의 업무 연결이 확인되지 않았습니다. 자동 반복은 멈춥니다."
-            return {**measured, "systemMessage": (measured.get("systemMessage", "") + " " + message).strip()}
-    result = stop_result(payload, filename, cwd, measurement_root)
+            result["systemMessage"] = (result.get("systemMessage", "") + " " + message).strip()
+        else:
+            try:
+                if claim is None or claim():
+                    result["decision"] = "block"
+                    result["reason"] = (reminder + " " + result.get("reason", "")).strip()
+            except (OSError, ValueError, sqlite3.Error):
+                message = "현재 실행의 업무 연결 안내를 원장에 기록하지 못했습니다."
+                result["systemMessage"] = (result.get("systemMessage", "") + " " + message).strip()
     if measured.get("systemMessage"):
         result["systemMessage"] = (measured["systemMessage"] + " " + result.get("systemMessage", "")).strip()
     return result
