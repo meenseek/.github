@@ -761,7 +761,38 @@ class LedgerTests(unittest.TestCase):
                 db.execute("INSERT INTO tool_events VALUES ('s','t','call','{}')")
             v.inspect_execution(self.store, state)
             self.assertEqual(set(state["incidents"]), {"silent", "assignment"})
-            self.assertFalse(state["cron_rejections"])
+            self.assertFalse(state["quota_rejections"])
+
+    def test_existing_cron_proof_reaches_compatibility_after_restart(self):
+        import sys
+        with mock.patch.object(sys, "path", [str(BASE.parent / "operations"), *sys.path]):
+            import codex_compatibility as probe
+        self.write_cron_rejection()
+        (self.store.root / "enabled.json").write_text('{"installation_subject":"test"}')
+        runtime = dict(since=self.state["since"], fingerprint="test", hooks_verified=9, cli="test", bundle=[])
+        with self.store.connection() as db:
+            turn = db.execute("SELECT session,id,work_id,data FROM turns WHERE id='t'").fetchone()
+            source = db.execute("SELECT * FROM sources WHERE session='s'").fetchone()
+            self.state["cron_rejections"] = [v.fingerprint(dict(turn), dict(source))]
+        self.path.unlink()
+        state = self.state
+        with (mock.patch.object(probe, "runtime", return_value=runtime),
+              mock.patch.object(v.time, "time", return_value=time.time() + 1200),
+              mock.patch.object(v, "queue") as notices):
+            for _ in range(2):
+                state = json.loads(json.dumps(state))
+                v.inspect_execution(self.store, state)
+                problems = v.inspect_compatibility(self.module, self.store, state)
+                v.observe_problems(state, "compatibility", problems)
+                self.assertEqual(state["compatibility"]["signals"]["cron"], {"expired_rejection": 1})
+                self.assertFalse(state["incidents"])
+                self.assertNotIn("cron_rejections", state)
+            notices.assert_not_called()
+            with self.store.connection(write=True) as db:
+                db.execute("INSERT INTO receipts VALUES ('s','t','late','{}')")
+            v.inspect_execution(self.store, state)
+            self.assertEqual(v.inspect_compatibility(self.module, self.store, state), ["cron"])
+            self.assertFalse(state["quota_rejections"])
 
     def test_expired_cron_requires_prior_verdict_and_unchanged_evidence(self):
         self.write_cron_rejection()
@@ -775,7 +806,7 @@ class LedgerTests(unittest.TestCase):
                 db.execute("UPDATE sources SET inode=inode+1 WHERE session='s'")
             v.inspect_execution(self.store, self.state)
             self.assertIn("assignment", self.state["incidents"])
-            self.assertFalse(self.state["cron_rejections"])
+            self.assertFalse(self.state["quota_rejections"])
 
     def test_changed_cron_file_invalidates_prior_verdict_even_if_removed_again(self):
         self.write_cron_rejection()
@@ -786,7 +817,7 @@ class LedgerTests(unittest.TestCase):
             self.path.unlink()
             v.inspect_execution(self.store, self.state)
             self.assertIn("assignment", self.state["incidents"])
-            self.assertFalse(self.state["cron_rejections"])
+            self.assertFalse(self.state["quota_rejections"])
 
     def test_missed_hook_uses_execution_not_idle_time(self):
         v.inspect_execution(self.store, self.state)
