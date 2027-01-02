@@ -1054,6 +1054,7 @@ class HookTests(unittest.TestCase):
             (state / "local-observation").mkdir()
             event = h.measurement_event({"hook_event_name": "UserPromptSubmit"})
             self.assertIn("systemMessage", event)
+            self.send_notice.assert_called_once_with("review")
 
     def test_actual_stop_contract_names_missing_work_observations_before_paths(self):
         self.arm_bind(finalize=False)
@@ -1185,6 +1186,8 @@ class HookTests(unittest.TestCase):
 
     def setUp(self):
         self.notify = self.enterContext(mock.patch.object(h, "notify_ledger"))
+        # A retry without a session ID calls the transport directly.
+        self.send_notice = self.enterContext(mock.patch.object(h, "send_ledger_notice", return_value=True))
         self.fixture = fixture_module.CompletionTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
